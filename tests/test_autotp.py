@@ -1,0 +1,742 @@
+"""Tests for the auto take-profit. Run from the program folder:  python -m unittest discover -s tests -v"""
+
+import logging
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from decimal import Decimal as D
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import autotp  # noqa: E402
+
+LOG = logging.getLogger("autotp-tests")
+LOG.addHandler(logging.NullHandler())
+LOG.propagate = False
+
+
+def option_order(order_id, side="BUY", filled="0", total="40", avg=None, status="SUBMITTED",
+                 underlying="SPY", strike="728.0", expiry="2026-11-26", right="PUT", coid=None, legs=None):
+    raw = {
+        "client_order_id": coid or f"C{order_id}",
+        "order_id": order_id,
+        "symbol": underlying,
+        "side": side,
+        "status": status,
+        "order_type": "LIMIT",
+        "instrument_type": "OPTION",
+        "time_in_force": "DAY",
+        "total_quantity": total,
+        "filled_quantity": filled,
+        "filled_price": avg,
+        "limit_price": "3.50",
+        "option_strategy": "SINGLE",
+        "legs": legs if legs is not None else [{
+            "id": "L1", "symbol": underlying, "side": side, "quantity": total, "option_type": right,
+            "option_category": "AMERICAN", "strike_price": strike, "option_contract_multiplier": "100",
+            "option_expire_date": expiry,
+        }],
+    }
+    return raw
+
+
+def stock_order(order_id, side="BUY", filled="10", avg="100"):
+    return {"client_order_id": f"C{order_id}", "order_id": order_id, "symbol": "AAPL", "side": side,
+            "status": "FILLED", "instrument_type": "EQUITY", "total_quantity": filled,
+            "filled_quantity": filled, "filled_price": avg}
+
+
+class FakeBroker:
+    def __init__(self):
+        self.open = []
+        self.history = []
+        self.details = {}
+        self.placed = []
+        self.errors = []          # exceptions to raise on the next place calls
+        self.ghost_success = False  # raise an unclear error but still record the order (like a timeout)
+        self.calls = []           # which Webull lists and look-ups were called, in order
+        self.detail_errors = []   # exceptions to raise on the next order look-ups
+
+    def open_orders(self, account_id, **kw):
+        self.calls.append("open")
+        return [dict(o) for o in self.open]
+
+    def orders_since(self, account_id, since, max_pages=10, **kw):
+        self.calls.append("history")
+        return [dict(o) for o in self.history]
+
+    def order_detail(self, account_id, client_order_id, **kw):
+        self.calls.append("detail")
+        if self.detail_errors:
+            raise self.detail_errors.pop(0)
+        found = self.details.get(client_order_id)
+        if found is None:
+            for o in self.open + self.history:
+                if o.get("client_order_id") == client_order_id:
+                    found = o
+        return dict(found) if found else None
+
+    def place_sell_limit(self, account_id, order, qty, price, client_order_id, close_intent):
+        if self.errors:
+            err = self.errors.pop(0)
+            if self.ghost_success and not err.rejected:
+                self.details[client_order_id] = {"client_order_id": client_order_id, "side": "SELL", "status": "SUBMITTED"}
+            raise err
+        self.placed.append(SimpleNamespace(coid=client_order_id, qty=qty, price=price, label=order.label,
+                                           close_intent=close_intent, underlying=order.underlying))
+        self.details[client_order_id] = {"client_order_id": client_order_id, "side": "SELL", "status": "SUBMITTED"}
+        return {"client_order_id": client_order_id, "order_id": "W" + client_order_id}
+
+
+class Base(unittest.TestCase):
+    CONFIG = (ROOT / "config.example.ini").read_text(encoding="utf-8")
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.cfg = self.dir / "config.ini"
+        self.cfg.write_text(self.CONFIG.replace("mode = dry-run", "mode = live"), encoding="utf-8")
+        self.store = autotp.SettingsStore(self.cfg)
+        self.broker = FakeBroker()
+        self.notifier = autotp.Notifier(self.store, LOG)
+        self.engine = autotp.TakeProfitEngine(self.broker, self.store, "ACCT", False, self.notifier, LOG,
+                                              sleep=lambda s: None)
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def set(self, section, key, value):
+        self.store.save_value(section, key, value)
+
+
+class TestTakeProfit(Base):
+    def test_full_fill_sells_ten_dollars_above(self):
+        self.engine.baseline()
+        self.broker.history.append(option_order("B1", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        self.assertEqual(len(self.broker.placed), 1)
+        p = self.broker.placed[0]
+        self.assertEqual((p.qty, p.price), (D("40"), D("3.60")))
+        self.assertEqual(p.label, "SPY 26 Nov 728 PUT")
+
+    def test_twenty_and_fifty_dollars(self):
+        self.engine.baseline()
+        self.set("take_profit", "dollars_per_contract", "20")
+        self.broker.history.append(option_order("B1", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        self.set("take_profit", "dollars_per_contract", "50")
+        self.broker.history.append(option_order("B2", filled="10", avg="2.15", status="FILLED"))
+        self.engine.poll_once()
+        self.assertEqual([p.price for p in self.broker.placed], [D("3.70"), D("2.65")])
+
+    def test_partial_fills_get_their_own_sells(self):
+        self.engine.baseline()
+        order = option_order("B1", filled="15", avg="3.50", status="PARTIAL_FILLED")
+        self.broker.open.append(order)
+        self.engine.poll_once()
+        order.update(filled_quantity="40", filled_price="3.52", status="FILLED")
+        self.broker.open.remove(order)
+        self.broker.history.append(order)
+        self.engine.poll_once()
+        got = [(p.qty, p.price) for p in self.broker.placed]
+        # second batch: (3.52*40 - 3.50*15) / 25 = 3.532, + 0.10 = 3.632, rounded up to 3.64
+        self.assertEqual(got, [(D("15"), D("3.60")), (D("25"), D("3.64"))])
+        self.assertNotEqual(self.broker.placed[0].coid, self.broker.placed[1].coid)
+
+    def test_same_fill_seen_twice_sells_once(self):
+        self.engine.baseline()
+        order = option_order("B1", filled="40", avg="3.50", status="FILLED")
+        self.broker.history.append(order)
+        self.broker.details[order["client_order_id"]] = order
+        self.engine.on_event({"client_order_id": order["client_order_id"], "side": "BUY", "scene_type": "FINAL_FILLED"})
+        self.engine.poll_once()
+        self.engine.poll_once()
+        self.assertEqual(len(self.broker.placed), 1)
+
+    def test_parallel_triggers_sell_once(self):
+        self.engine.baseline()
+        order = option_order("B1", filled="40", avg="3.50", status="FILLED")
+        self.broker.history.append(order)
+        self.broker.details[order["client_order_id"]] = order
+        threads = [threading.Thread(target=self.engine.on_event,
+                                    args=({"client_order_id": order["client_order_id"], "side": "BUY",
+                                           "scene_type": "FINAL_FILLED"},)) for _ in range(8)]
+        threads.append(threading.Thread(target=self.engine.poll_once))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.broker.placed), 1)
+
+    def test_fills_before_start_are_left_alone(self):
+        self.broker.history.append(option_order("OLD", filled="40", avg="3.00", status="FILLED"))
+        resting = option_order("REST", filled="10", avg="2.00", status="PARTIAL_FILLED")
+        self.broker.open.append(resting)
+        self.engine.baseline()
+        self.engine.poll_once()
+        self.assertEqual(self.broker.placed, [])
+        resting.update(filled_quantity="40", filled_price="2.05", status="FILLED")
+        self.engine.poll_once()
+        self.assertEqual(len(self.broker.placed), 1)
+        p = self.broker.placed[0]
+        # only the 30 that filled after start: (2.05*40 - 2.00*10) / 30 = 2.0667, + 0.10 -> 2.17
+        self.assertEqual((p.qty, p.price), (D("30"), D("2.17")))
+
+    def test_resting_order_that_fills_after_leaving_the_window(self):
+        resting = option_order("REST", filled="0", status="SUBMITTED")
+        self.broker.open.append(resting)
+        self.engine.baseline()
+        self.engine.poll_once()
+        self.broker.open.remove(resting)  # filled; too old to show in the 15-minute history window
+        self.broker.details[resting["client_order_id"]] = dict(resting, filled_quantity="40",
+                                                                filled_price="3.10", status="FILLED")
+        self.engine.poll_once()
+        self.assertEqual([(p.qty, p.price) for p in self.broker.placed], [(D("40"), D("3.20"))])
+
+    def test_ignores_sells_stocks_and_spreads(self):
+        self.engine.baseline()
+        two_legs = [{"symbol": "SPY", "option_type": "PUT", "strike_price": "728", "option_expire_date": "2026-11-26"},
+                    {"symbol": "SPY", "option_type": "PUT", "strike_price": "725", "option_expire_date": "2026-11-26"}]
+        self.broker.history += [
+            option_order("S1", side="SELL", filled="40", avg="3.60", status="FILLED"),
+            stock_order("ST1"),
+            option_order("SP1", filled="5", avg="1.00", status="FILLED", legs=two_legs),
+        ]
+        self.engine.poll_once()
+        self.assertEqual(self.broker.placed, [])
+
+    def test_symbol_filter(self):
+        self.set("take_profit", "symbols", "QQQ")
+        self.engine.baseline()
+        self.broker.history.append(option_order("B1", filled="5", avg="3.50", status="FILLED"))
+        self.broker.history.append(option_order("B2", filled="5", avg="1.20", status="FILLED", underlying="QQQ"))
+        self.engine.poll_once()
+        self.assertEqual([p.underlying for p in self.broker.placed], ["QQQ"])
+
+    def test_dry_run_places_nothing(self):
+        self.set("take_profit", "mode", "dry-run")
+        self.engine.baseline()
+        self.broker.history.append(option_order("B1", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        self.engine.poll_once()
+        self.assertEqual(self.broker.placed, [])
+        self.assertEqual(self.engine.dry_runs, 1)
+        self.assertIn("3.60", self.engine.last_action)
+
+    def test_pause_skips(self):
+        self.engine.baseline()
+        self.engine.paused = True
+        self.broker.history.append(option_order("B1", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        self.engine.paused = False
+        self.engine.poll_once()
+        self.assertEqual(self.broker.placed, [])  # skipped while paused, not queued
+
+    def test_rejection_retries_on_coarser_price_step(self):
+        self.engine.baseline()
+        self.broker.errors.append(autotp.BrokerError("price not a valid increment", 417))
+        self.broker.history.append(option_order("B1", filled="3", avg="3.52", status="FILLED", underlying="NVDA",
+                                                strike="190.0"))
+        self.engine.poll_once()
+        self.assertEqual([p.price for p in self.broker.placed], [D("3.70")])  # 3.65 refused, then 10-cent step
+
+    def test_refused_spy_sell_keeps_its_price(self):
+        self.engine.baseline()
+        self.broker.errors.append(autotp.BrokerError("insufficient position", 417))
+        self.broker.history.append(option_order("B1", filled="40", avg="3.52", status="FILLED"))
+        self.engine.poll_once()
+        self.assertEqual([p.price for p in self.broker.placed], [D("3.62")])  # SPY moves in 1 cent at every price
+
+    def test_bracket_buy_keeps_its_own_exits(self):
+        self.engine.baseline()
+        bracket = option_order("B1", filled="40", avg="3.50", status="FILLED")
+        bracket["combo_type"] = "OTOCO"
+        self.broker.history.append(bracket)
+        self.broker.history.append(option_order("B2", filled="10", avg="2.00", status="FILLED"))
+        self.engine.poll_once()
+        self.engine.poll_once()
+        self.assertEqual([(p.qty, p.price) for p in self.broker.placed], [(D("10"), D("2.10"))])
+        self.assertEqual(self.engine.failed, 0)
+
+    def test_grouped_bracket_from_history_is_recognised(self):
+        page = [{"client_order_id": "G1", "combo_type": "OTO", "orders": [option_order("B1", filled="5", avg="1.00")]}]
+        self.assertEqual(autotp.parse_order(autotp.flatten_orders(page)[0]).combo, "OTO")
+
+    def test_missing_fill_price_in_dry_run_is_not_a_failure(self):
+        self.set("take_profit", "mode", "dry-run")
+        self.engine.baseline()
+        self.broker.history.append(option_order("B1", filled="40", avg=None, status="FILLED"))
+        self.engine.poll_once()
+        self.assertEqual((self.engine.failed, self.engine.dry_runs), (0, 1))
+        self.assertEqual(list(self.notifier.sent), [])
+
+    def test_unclear_error_does_not_double_sell(self):
+        self.engine.baseline()
+        self.broker.ghost_success = True
+        self.broker.errors.append(autotp.BrokerError("read timed out", None))
+        self.broker.history.append(option_order("B1", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        self.assertEqual(self.broker.placed, [])  # the first try did reach Webull, so no second sell
+        self.assertEqual(self.engine.placed, 1)
+        self.assertEqual(self.engine.failed, 0)
+
+    def test_gives_up_loudly(self):
+        self.engine.baseline()
+        self.broker.errors += [autotp.BrokerError("insufficient position", 417) for _ in range(4)]
+        self.broker.history.append(option_order("B1", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        self.engine.poll_once()
+        self.assertEqual(self.broker.placed, [])
+        self.assertEqual(self.engine.failed, 1)
+        self.assertTrue(any("COULD NOT" in m for m in self.notifier.sent))
+
+    def test_documented_event_payload_for_a_stock_is_ignored(self):
+        payload = {"account_id": "X", "order_id": "036LVUOVRA8BV0KHKN60000000",
+                   "client_order_id": "6adeba36fc174acd92538e990c06274e", "order_status": "PARTIAL_FILLED",
+                   "symbol": "AAPL", "qty": "3.0", "filled_price": "10.0", "filled_qty": "1.0", "side": "BUY",
+                   "scene_type": "FILLED", "category": "US_STOCK", "order_type": "LIMIT"}
+        self.broker.details[payload["client_order_id"]] = stock_order("036LVUOVRA8BV0KHKN60000000")
+        self.engine.on_event(payload)
+        self.engine.on_event('{"side": "SELL", "scene_type": "FINAL_FILLED", "client_order_id": "x"}')
+        self.engine.on_event(b"not json")
+        self.assertEqual(self.broker.placed, [])
+
+
+class TestPrices(unittest.TestCase):
+    def setUp(self):
+        self.s = autotp.Settings(tp_dollars=D("10"))
+
+    def t(self, fill, underlying, **kw):
+        s = autotp.Settings(**dict(vars_of(self.s), **kw))
+        return autotp.target_price(D(fill), s, underlying)
+
+    def test_steps(self):
+        self.assertEqual(self.t("3.50", "SPY"), D("3.60"))
+        self.assertEqual(self.t("3.505", "SPY"), D("3.61"))        # rounds up
+        self.assertEqual(self.t("3.52", "NVDA"), D("3.65"))        # 5-cent steps from $3
+        self.assertEqual(self.t("2.47", "NVDA"), D("2.57"))        # 1-cent steps under $3
+        self.assertEqual(self.t("2.93", "NVDA"), D("3.05"))        # crosses $3
+        self.assertEqual(self.t("4.20", "SPXW"), D("4.30"))
+        self.assertEqual(self.t("2.93", "SPXW"), D("3.10"))        # 5/10-cent index steps
+        self.assertEqual(self.t("0.07", "SPY"), D("0.17"))
+
+    def test_nearest_rounding(self):
+        self.assertEqual(self.t("3.52", "NVDA", rounding="nearest"), D("3.60"))
+        self.assertEqual(self.t("3.505", "SPY", rounding="nearest"), D("3.61"))
+
+    def test_never_at_or_below_fill(self):
+        self.assertGreater(self.t("3.52", "NVDA", tp_dollars=D("1"), rounding="nearest"), D("3.52"))
+
+    def test_market_hours(self):
+        from datetime import datetime, timezone
+        utc = lambda *a: datetime(*a, tzinfo=timezone.utc)
+        self.assertTrue(autotp.us_market_hours(utc(2026, 11, 25, 15, 0)))     # Wed 10:00 New York
+        self.assertFalse(autotp.us_market_hours(utc(2026, 11, 25, 22, 0)))    # 17:00
+        self.assertFalse(autotp.us_market_hours(utc(2026, 11, 28, 15, 0)))    # Saturday
+        self.assertTrue(autotp.us_market_hours(utc(2026, 7, 15, 13, 35)))     # 9:35 summer time
+        self.assertFalse(autotp.us_market_hours(utc(2026, 7, 15, 13, 20)))    # 9:20 summer time
+        self.assertTrue(autotp.us_market_hours(utc(2026, 3, 9, 13, 30)))      # day after clocks change
+
+    def test_parse_tp(self):
+        self.assertEqual(autotp.parse_tp("$20"), D("20"))
+        self.assertEqual(autotp.parse_tp(" 12.5 "), D("12.5"))
+        for bad in ("abc", "0", "-5", "5000", "nan", ""):
+            with self.assertRaises(ValueError):
+                autotp.parse_tp(bad)
+        self.assertEqual(autotp.fmt_dollars(D("20")), "20")
+        self.assertEqual(autotp.fmt_dollars(D("12.50")), "12.5")
+
+
+def vars_of(settings):
+    return {f: getattr(settings, f) for f in settings.__dataclass_fields__}
+
+
+class TestOrdersAndIds(unittest.TestCase):
+    def test_shapes(self):
+        history = {"data": [{"client_order_id": "A", "combo_type": "NORMAL",
+                             "orders": [option_order("B1", filled="1", avg="1")]}], "pagination_key": None}
+        detail = {"client_order_id": "A", "combo_type": "NORMAL", "orders": [option_order("B2")]}
+        self.assertEqual([o["order_id"] for o in autotp.flatten_orders(history)], ["B1"])
+        self.assertEqual([o["order_id"] for o in autotp.flatten_orders(detail)], ["B2"])
+        self.assertEqual(len(autotp.flatten_orders([option_order("B3")])), 1)
+
+    def test_real_webull_history_shape(self):
+        # Same shape as Webull's order history for an app-placed 0DTE buy (made-up order).
+        page = [{"client_order_id": "0A1B2C3D4E5F6G7H8J9K000000", "combo_type": "NORMAL", "orders": [{
+            "symbol": "SPY", "side": "BUY", "status": "FILLED",
+            "legs": [{"id": "0A1B2C3D4E5F6G7H8J9K000000", "quantity": "40.000000", "side": "BUY", "symbol": "SPY",
+                      "option_type": "PUT", "option_expire_date": "2026-11-27", "strike_price": "728.000000",
+                      "option_category": "AMERICAN", "option_contract_multiplier": "100.000000",
+                      "option_contract_deliverable": "100.000000"}],
+            "client_order_id": "0A1B2C3D4E5F6G7H8J9K000000", "order_type": "LIMIT", "instrument_type": "OPTION",
+            "order_id": "0A1B2C3D4E5F6G7H8J9K000000", "support_trading_session": "CORE", "total_quantity": "40",
+            "filled_quantity": "40", "place_time": "1795800000000", "option_strategy": "SINGLE",
+            "place_time_at": "2026-11-27T15:20:00.000Z", "filled_time": "1795800004000",
+            "filled_time_at": "2026-11-27T15:20:04.000Z", "filled_price": "3.500000", "time_in_force": "DAY",
+            "limit_price": "3.500000"}]}]
+        orders = [autotp.parse_order(o) for o in autotp.flatten_orders(page)]
+        self.assertEqual(len(orders), 1)
+        o = orders[0]
+        self.assertEqual((o.side, o.underlying, o.strike, o.expiry, o.right), ("BUY", "SPY", "728.00", "2026-11-27", "PUT"))
+        self.assertEqual((o.filled_qty, o.avg_price), (D("40"), D("3.500000")))
+        self.assertEqual((o.label, o.combo), ("SPY 27 Nov 728 PUT", "NORMAL"))
+        self.assertEqual(autotp.target_price(o.avg_price, autotp.Settings(), o.underlying), D("3.60"))
+
+    def test_occ_symbol_without_legs(self):
+        raw = {"order_id": "X", "symbol": "SPY261126P00728000", "side": "BUY", "filled_quantity": "2",
+               "filled_price": "1.5", "instrument_type": "OPTION"}
+        o = autotp.parse_order(raw)
+        self.assertEqual((o.underlying, o.expiry, o.right, o.strike), ("SPY", "2026-11-26", "PUT", "728.00"))
+
+    def test_ids(self):
+        a = autotp.tp_client_order_id("0352U72LQI6DT0KF41GK000000", D("40"))
+        self.assertEqual(a, autotp.tp_client_order_id("0352U72LQI6DT0KF41GK000000", D("40")))
+        self.assertNotEqual(a, autotp.tp_client_order_id("0352U72LQI6DT0KF41GK000000", D("41")))
+        for attempt in range(4):
+            coid = autotp.tp_client_order_id("X" * 40, D("99999"), attempt)
+            self.assertLessEqual(len(coid), 32)
+            self.assertRegex(coid, r"^[A-Za-z0-9_-]+$")
+
+
+class TestSettingsAndCommands(Base):
+    def test_config_briefly_missing_keeps_settings(self):
+        import os
+        self.set("take_profit", "dollars_per_contract", "25")
+        moved = self.cfg.with_name("config.saving")
+        os.replace(self.cfg, moved)                      # an editor replacing the file
+        self.assertFalse(self.store.maybe_reload())
+        self.assertEqual(self.store.settings.tp_dollars, D("25"))
+        os.replace(moved, self.cfg)
+        self.cfg.write_text(self.cfg.read_text(encoding="utf-8").replace("dollars_per_contract = 25",
+                                                                         "dollars_per_contract = 30"), encoding="utf-8")
+        os.utime(self.cfg, (time.time() + 5, time.time() + 5))
+        self.assertTrue(self.store.maybe_reload())
+        self.assertEqual(self.store.settings.tp_dollars, D("30"))
+
+    def test_half_saved_config_keeps_settings(self):
+        import os
+        self.set("take_profit", "dollars_per_contract", "25")
+        self.cfg.write_text("[webull]\napp_key =\n", encoding="utf-8")   # cut off mid-save
+        os.utime(self.cfg, (time.time() + 5, time.time() + 5))
+        self.assertFalse(self.store.maybe_reload())
+        self.assertEqual(self.store.settings.tp_dollars, D("25"))
+
+    def test_save_value_keeps_comments(self):
+        self.set("take_profit", "dollars_per_contract", "25")
+        text = self.cfg.read_text(encoding="utf-8")
+        self.assertIn("dollars_per_contract = 25\n", text)
+        self.assertIn("; Dollars per contract above your fill.", text)
+        self.assertEqual(self.store.settings.tp_dollars, D("25"))
+
+    def test_inline_comment_survives(self):
+        self.cfg.write_text(self.cfg.read_text().replace("dollars_per_contract = 10",
+                                                         "dollars_per_contract = 10   ; my usual"), encoding="utf-8")
+        self.store.reload(force=True)
+        self.assertEqual(self.store.settings.tp_dollars, D("10"))
+        self.set("take_profit", "dollars_per_contract", "50")
+        self.assertIn("dollars_per_contract = 50   ; my usual", self.cfg.read_text())
+        self.assertEqual(self.store.settings.tp_dollars, D("50"))
+
+    def test_missing_key_is_added(self):
+        self.cfg.write_text("[take_profit]\nmode = live\n", encoding="utf-8")
+        self.store.reload(force=True)
+        self.set("take_profit", "dollars_per_contract", "30")
+        self.set("advanced", "poll_seconds", "2")
+        self.assertEqual(self.store.settings.tp_dollars, D("30"))
+        self.assertEqual(self.store.settings.poll_seconds, 2.0)
+
+    def test_commands(self):
+        console = autotp.Console(self.engine, self.store, threading.Event())
+        self.assertIn("$20 a contract", console.handle("tp 20"))
+        self.assertEqual(self.store.settings.tp_dollars, D("20"))
+        self.assertIn("$50 a contract", console.handle("$50"))
+        self.assertEqual(self.store.settings.tp_dollars, D("50"))
+        self.assertIn("isn't a dollar amount", console.handle("tp abc"))
+        self.assertEqual(self.store.settings.tp_dollars, D("50"))
+        console.handle("dry")
+        self.assertFalse(self.store.settings.live)
+        console.handle("live")
+        self.assertTrue(self.store.settings.live)
+        console.handle("pause")
+        self.assertTrue(self.engine.paused)
+        console.handle("resume")
+        self.assertFalse(self.engine.paused)
+        self.assertIn("Take-profit: $50 a contract", console.handle("status"))
+        stop = threading.Event()
+        autotp.Console(self.engine, self.store, stop).handle("quit")
+        self.assertTrue(stop.is_set())
+
+    def test_new_tp_applies_to_next_fill(self):
+        self.engine.baseline()
+        console = autotp.Console(self.engine, self.store, threading.Event())
+        self.broker.history.append(option_order("B1", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        console.handle("tp 50")
+        self.broker.history.append(option_order("B2", filled="40", avg="3.50", status="FILLED"))
+        self.engine.poll_once()
+        self.assertEqual([p.price for p in self.broker.placed], [D("3.60"), D("4.00")])
+
+
+class TestWholeProgram(unittest.TestCase):
+    """Runs main() end to end against a fake Webull: start, fill, type commands, quit."""
+
+    def test_makes_config_from_example(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            (tmp / "config.example.ini").write_text(Base.CONFIG, encoding="utf-8")
+            old = autotp.BASE_DIR
+            autotp.BASE_DIR = tmp
+            try:
+                code = autotp.main(["--config", str(tmp / "config.ini")])
+            finally:
+                autotp.BASE_DIR = old
+            self.assertEqual(code, 2)
+            self.assertEqual((tmp / "config.ini").read_text(encoding="utf-8"), Base.CONFIG)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_main_loop(self):
+        import builtins
+        import time as _time
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            cfg = tmp / "config.ini"
+            cfg.write_text(Base.CONFIG.replace("app_key =", "app_key = k").replace("app_secret =", "app_secret = s")
+                           .replace("poll_seconds = 1", "poll_seconds = 0.5"), encoding="utf-8")
+            fake = FakeBroker()
+            fake.history.append(option_order("OLD", filled="5", avg="1.00", status="FILLED"))
+            polls = {"n": 0}
+            real_open = fake.open_orders
+
+            def open_orders(account_id, **kw):
+                polls["n"] += 1
+                if polls["n"] == 3:  # a new fill shows up after startup
+                    fake.history.append(option_order("NEW", filled="40", avg="3.50", status="FILLED"))
+                return real_open(account_id, **kw)
+
+            fake.open_orders = open_orders
+            fake.accounts = lambda: [{"account_id": "A1", "account_number": "CMY1", "account_type": "CASH"}]
+            fake.run_events = lambda *a, **k: None
+            replies = iter(["status", "tp 20", None, "quit"])
+
+            def fake_input(prompt=""):
+                value = next(replies)
+                if value is None:
+                    _time.sleep(2.0)
+                    return "status"
+                return value
+
+            old = (autotp.WebullBroker, autotp.BASE_DIR, builtins.input, autotp.us_market_hours)
+            autotp.WebullBroker = lambda settings, base_dir: fake
+            autotp.BASE_DIR = tmp
+            builtins.input = fake_input
+            autotp.us_market_hours = lambda now=None: True
+            try:
+                code = autotp.main(["--config", str(cfg), "--live"])
+            finally:
+                autotp.WebullBroker, autotp.BASE_DIR, builtins.input, autotp.us_market_hours = old
+            self.assertEqual(code, 0)
+            self.assertEqual([(p.qty, p.price) for p in fake.placed], [(D("40"), D("3.70"))])  # tp 20 applied
+            self.assertIn("mode = live", cfg.read_text())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestSdkRequests(unittest.TestCase):
+    """Builds the real Webull SDK requests (no network) to check what would be sent."""
+
+    def setUp(self):
+        try:
+            from webull.trade.trade.v3.order_operation_v3 import OrderOperationV3
+            from webull.trade.trade.v2.account_info_v2 import AccountV2
+        except ImportError:
+            self.skipTest("webull SDK not installed")
+        self.sent = []
+        sent = self.sent
+
+        class Stub:
+            def get_response(self, request):
+                sent.append(request)
+                return SimpleNamespace(status_code=200, json=lambda: {"client_order_id": "x", "order_id": "y"})
+
+        stub = Stub()
+        tc = SimpleNamespace(order_v3=OrderOperationV3(stub), account_v2=AccountV2(stub))
+        self.broker = autotp.WebullBroker(autotp.Settings(), ROOT, trade_client=tc)
+
+    def test_place_sell_limit_request(self):
+        order = autotp.parse_order(option_order("B1", filled="40", avg="3.50"))
+        self.broker.place_sell_limit("ACCT", order, D("40"), D("3.60"), "ATPABC", close_intent=False)
+        req = self.sent[-1]
+        self.assertEqual(req.get_action_name(), "/trading/orders/place")
+        body = req.get_body_params()
+        self.assertEqual(body["account_id"], "ACCT")
+        new = body["new_orders"][0]
+        self.assertEqual((new["side"], new["order_type"], new["limit_price"], new["quantity"]),
+                         ("SELL", "LIMIT", "3.60", "40"))
+        self.assertEqual((new["instrument_type"], new["option_strategy"], new["time_in_force"]),
+                         ("OPTION", "SINGLE", "DAY"))
+        self.assertNotIn("position_intent", new)
+        leg = new["legs"][0]
+        self.assertEqual((leg["symbol"], leg["strike_price"], leg["option_expire_date"], leg["option_type"]),
+                         ("SPY", "728.00", "2026-11-26", "PUT"))
+        self.assertEqual(req.get_headers().get("category"), "US_OPTION")
+
+    def test_margin_adds_sell_to_close(self):
+        order = autotp.parse_order(option_order("B1", filled="1", avg="1.00"))
+        self.broker.place_sell_limit("ACCT", order, D("1"), D("1.10"), "ATPABC", close_intent=True)
+        self.assertEqual(self.sent[-1].get_body_params()["new_orders"][0]["position_intent"], "SELL_TO_CLOSE")
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class TestRateLimits(Base):
+    """Webull allows 2 order-list or order look-up calls in any 2 seconds; fill alerts go first."""
+
+    def limit(self):
+        clock = FakeClock()
+        return autotp.RateLimit(2, 2.0, clock=clock, sleep=clock.sleep), clock
+
+    def test_two_calls_then_waits_for_the_window(self):
+        limit, clock = self.limit()
+        self.assertTrue(limit.take(wait=0))
+        clock.now += 1.0
+        self.assertTrue(limit.take(wait=0))
+        self.assertFalse(limit.take(wait=0))      # a third inside the window would get "too many requests"
+        clock.now += 1.3                         # the first call is now 2.3s old
+        self.assertTrue(limit.take(wait=0))
+
+    def test_waiting_call_sleeps_until_there_is_room(self):
+        limit, clock = self.limit()
+        start = clock.now
+        for _ in range(3):
+            self.assertTrue(limit.take(wait=5.0))
+        self.assertAlmostEqual(clock.now - start, 2.25)
+
+    def test_background_check_leaves_a_call_free_for_fill_alerts(self):
+        limit, clock = self.limit()
+        self.assertTrue(limit.take(wait=0, reserve=1))
+        self.assertFalse(limit.take(wait=0, reserve=1))  # the backup check holds back...
+        self.assertTrue(limit.take(wait=0))              # ...so a fill alert still gets straight in
+
+    def test_too_many_requests_widens_the_gap(self):
+        limit, clock = self.limit()
+        limit.slow_down()
+        limit.take(wait=0)
+        limit.take(wait=0)
+        clock.now += 2.3
+        self.assertFalse(limit.take(wait=0))
+        clock.now += 0.3
+        self.assertTrue(limit.take(wait=0))
+
+    def test_too_many_requests_is_busy_not_rejected(self):
+        err = autotp.BrokerError("Too many requests", 429, "TOO_MANY_REQUESTS")
+        self.assertTrue(err.busy)
+        self.assertFalse(err.rejected)
+        self.assertTrue(autotp.BrokerError("bad price", 400, "INVALID_PRICE").rejected)
+
+    def test_busy_retries_the_same_price(self):
+        self.engine.baseline()
+        self.broker.errors.append(autotp.BrokerError("Too many requests", 429, "TOO_MANY_REQUESTS"))
+        self.broker.history.append(option_order("B1", filled="40", avg="3.52", status="FILLED"))
+        self.engine.poll_once()
+        self.assertEqual([p.price for p in self.broker.placed], [D("3.62")])  # not moved to the 3.70 step
+        self.assertEqual(self.broker.calls.count("detail"), 0)               # nothing to double-check
+
+    def test_backup_check_takes_turns(self):
+        self.engine.baseline()
+        self.broker.calls.clear()
+        for _ in range(4):
+            self.engine.poll_due()
+        self.assertEqual(self.broker.calls, ["open", "history", "open", "history"])
+
+    def test_closed_order_is_looked_up_if_recent_orders_miss_it(self):
+        self.engine.baseline()
+        self.engine.CLOSED_GRACE = 0.0
+        order = option_order("B1", filled="15", avg="3.50", status="PARTIAL_FILLED")
+        self.broker.open.append(order)
+        self.engine.poll_due()                      # open orders: 15 filled so far
+        done = dict(order, filled_quantity="40", filled_price="3.50", status="FILLED")
+        self.broker.open.clear()
+        self.broker.details[order["client_order_id"]] = done
+        self.engine.poll_due()                      # recent orders miss it, so it's looked up
+        self.engine.poll_due()                      # open orders: gone
+        self.engine.poll_due()
+        self.assertEqual([p.qty for p in self.broker.placed], [D("15"), D("25")])
+
+    def test_fill_alert_survives_a_busy_moment(self):
+        self.engine.baseline()
+        order = option_order("B1", filled="40", avg="3.50", status="FILLED")
+        self.broker.details[order["client_order_id"]] = order
+        self.broker.detail_errors.append(autotp.BrokerError("Too many requests", 429, "TOO_MANY_REQUESTS"))
+        self.engine.on_event({"client_order_id": order["client_order_id"], "side": "BUY", "scene_type": "FINAL_FILLED"})
+        self.assertEqual([(p.qty, p.price) for p in self.broker.placed], [(D("40"), D("3.60"))])
+
+    def test_two_fill_alerts_at_once_are_handled_side_by_side(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.engine.baseline()
+        self.engine.executor = ThreadPoolExecutor(max_workers=2)
+        for n in ("B1", "B2"):
+            order = option_order(n, filled="40", avg="3.50", status="FILLED")
+            self.broker.details[order["client_order_id"]] = order
+            self.engine.on_event({"client_order_id": order["client_order_id"], "side": "BUY", "scene_type": "FILLED"})
+        self.engine.executor.shutdown(wait=True)
+        self.assertEqual(len(self.broker.placed), 2)
+
+    def test_fill_alert_waits_for_the_order_record_to_catch_up(self):
+        self.engine.baseline()
+        order = option_order("B1", filled="40", avg="3.50", status="FILLED")
+        answers = [option_order("B1", filled="0", status="SUBMITTED"), order]
+        self.broker.order_detail = lambda account_id, coid, **kw: dict(answers.pop(0))
+        self.engine.on_event({"client_order_id": order["client_order_id"], "side": "BUY", "scene_type": "FINAL_FILLED"})
+        self.assertEqual([(p.qty, p.price) for p in self.broker.placed], [(D("40"), D("3.60"))])
+
+
+class TestSdkRateLimits(unittest.TestCase):
+    """The real broker wrapper holds calls back itself instead of letting Webull refuse them."""
+
+    def setUp(self):
+        self.calls = []
+        calls = self.calls
+
+        class OrderV3:
+            def list_order_open(self, account_id, pagination_key=None):
+                calls.append("open")
+                return SimpleNamespace(json=lambda: {"data": []})
+
+            def get_order_detail(self, account_id, client_order_id):
+                calls.append("detail")
+                return SimpleNamespace(json=lambda: {"client_order_id": client_order_id})
+
+        self.broker = autotp.WebullBroker(autotp.Settings(), ROOT, trade_client=SimpleNamespace(order_v3=OrderV3()))
+
+    def test_third_quick_call_is_held_back(self):
+        self.broker.open_orders("ACCT", wait=0)
+        self.broker.open_orders("ACCT", wait=0)
+        with self.assertRaises(autotp.RateLimited):
+            self.broker.open_orders("ACCT", wait=0)
+        self.assertEqual(self.calls, ["open", "open"])
+
+    def test_background_look_up_leaves_room_for_a_fill_alert(self):
+        self.broker.order_detail("ACCT", "A", wait=0, reserve=1)
+        with self.assertRaises(autotp.RateLimited):
+            self.broker.order_detail("ACCT", "B", wait=0, reserve=1)
+        self.broker.order_detail("ACCT", "C", wait=0)
+        self.assertEqual(self.calls, ["detail", "detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()
