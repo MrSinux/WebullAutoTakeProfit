@@ -116,8 +116,9 @@ at the top, and again under how it behaves.
 ### 11. A guard for margin accounts
 **Context.** In a margin account a buy can close a short position. A take-profit sell placed after that buy would
 open a new short.
-**Decision.** A margin account is refused at startup unless `allow_margin = true` is set in `config.ini`. When it is
-allowed, its sells are marked as closing sells (`SELL_TO_CLOSE`).
+**Decision.** A margin account is refused at startup unless `allow_margin = true` is set in `config.ini`. Every sell,
+in any account, is marked as a closing sell (`SELL_TO_CLOSE`): Webull refuses an option sell without it (found live
+on 27 Nov 2026, version 1.2.1).
 **Consequence.** Nothing changes for a cash account. A margin account needs a deliberate yes, meaning every option buy
 on it opens a long position.
 

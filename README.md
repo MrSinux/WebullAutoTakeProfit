@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/MrSinux/webull-autotp/actions/workflows/ci.yml"><img src="https://github.com/MrSinux/webull-autotp/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/version-1.2-0f766e" alt="Version 1.2">
+  <img src="https://img.shields.io/badge/version-1.2.1-0f766e" alt="Version 1.2.1">
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4" alt="Platform: Windows">
   <img src="https://img.shields.io/badge/broker-Webull%20Malaysia%20OpenAPI-555555" alt="Broker: Webull Malaysia OpenAPI">
@@ -128,7 +128,8 @@ The same made-up session as the picture above, replayed at its own pace: a fill,
 - **Inside Webull's rate limits.** Webull allows 2 calls in any 2 seconds to each order list and to order look-ups. autotp keeps a little under that, leaves a look-up free for a live fill, and handles up to four fills that land together side by side. If Webull still says "too many requests", it leaves more room from then on.
 - **No stop-losses.** If the price drops, your position stays open with only the take-profit working.
 - **Fees**: Webull's fees are about $0.80 a contract round trip on SPY and QQQ options (about $2 on SPXW), so a $10 take-profit on SPY nets about $9.20. Your take-profit is before fees.
-- **Margin accounts are refused** unless you set `allow_margin = true`. In a margin account a buy can close a short, and the take-profit sell would then open a new short. With it allowed, its sells are marked as closing sells (`SELL_TO_CLOSE`).
+- **Every sell is a closing sell** (`SELL_TO_CLOSE`). Webull refuses an option sell without it, on cash accounts too.
+- **Margin accounts are refused** unless you set `allow_margin = true`. In a margin account a buy can close a short, and a take-profit sell after it would have no long position to close.
 - **It only runs while its window is open.** To cover trades from your phone while your PC is off, run it on an always-on machine.
 
 ## Configuration

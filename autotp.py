@@ -37,7 +37,7 @@ from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-VERSION = "1.2"
+VERSION = "1.2.1"
 BASE_DIR = Path(__file__).resolve().parent
 D = Decimal
 CENT = D("0.01")
@@ -601,6 +601,7 @@ class WebullBroker:
             "side": "SELL",
             "time_in_force": "DAY",
             "entrust_type": "QTY",
+            "position_intent": "SELL_TO_CLOSE",  # Webull requires it on every option sell, cash accounts too
             "instrument_type": "OPTION",
             "market": "US",
             "symbol": order.underlying,
@@ -615,8 +616,6 @@ class WebullBroker:
                 "market": "US",
             }],
         }
-        if close_intent:
-            new_order["position_intent"] = "SELL_TO_CLOSE"
         return self._call(self.tc.order_v3.place_order, account_id, [new_order]) or {}
 
     def run_events(self, account_id: str, on_payload: Callable, log: logging.Logger,

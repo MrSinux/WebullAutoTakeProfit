@@ -580,7 +580,7 @@ class TestSdkRequests(unittest.TestCase):
                          ("SELL", "LIMIT", "3.60", "40"))
         self.assertEqual((new["instrument_type"], new["option_strategy"], new["time_in_force"]),
                          ("OPTION", "SINGLE", "DAY"))
-        self.assertNotIn("position_intent", new)
+        self.assertEqual(new["position_intent"], "SELL_TO_CLOSE")  # Webull requires it, cash accounts too
         leg = new["legs"][0]
         self.assertEqual((leg["symbol"], leg["strike_price"], leg["option_expire_date"], leg["option_type"]),
                          ("SPY", "728.00", "2026-11-26", "PUT"))
