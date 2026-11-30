@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MrSinux/webull-autotp/actions/workflows/ci.yml"><img src="https://github.com/MrSinux/webull-autotp/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://github.com/MrSinux/WebullAutoTakeProfit/actions/workflows/ci.yml"><img src="https://github.com/MrSinux/WebullAutoTakeProfit/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
   <img src="https://img.shields.io/badge/version-1.2.1-0f766e" alt="Version 1.2.1">
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4" alt="Platform: Windows">

@@ -153,7 +153,9 @@ replacing it, or it is read half-saved, the current settings stay until the new 
 **Context.** `config.ini` and `token/` together can place orders on the account, and the logs show trades.
 **Decision.** The repository lives on a personal GitHub account rather than the company's (decided on 26 Nov
 2026). It started private and was made public on 27 Nov 2026, as a fresh repository with only the cleaned-up
-history. `config.ini`, `token/` and `logs/` are git-ignored. The console picture and GIF come from
+history. On 30 Nov 2026 it took the name WebullAutoTakeProfit, the program's name without the spaces, like the
+other repositories on the account; GitHub sends the old links here. `config.ini`, `token/` and `logs/` are
+git-ignored. The console picture and GIF come from
 `tools/console_demo.py`, which runs the real program against a made-up account, in dry run, with nothing sent to
 Webull; the hero and the diagram are drawn with the same made-up numbers.
 **Consequence.** No keys, tokens, logs or account IDs are in the repository, and the console output can be made

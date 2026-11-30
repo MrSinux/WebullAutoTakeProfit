@@ -654,7 +654,7 @@ class Notifier:
             try:
                 body = json.dumps({"content": text[:1900]}).encode("utf-8")
                 req = urllib.request.Request(url, data=body, headers={
-                    "Content-Type": "application/json", "User-Agent": f"webull-autotp/{VERSION}"})
+                    "Content-Type": "application/json", "User-Agent": f"WebullAutoTakeProfit/{VERSION}"})
                 urllib.request.urlopen(req, timeout=10).read()
             except Exception as err:
                 self.log.debug("Discord message failed: %s", err)
