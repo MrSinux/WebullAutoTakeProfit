@@ -167,7 +167,7 @@ def main(argv=None) -> int:
 
     saved = (sys.stdout, autotp.WebullBroker, autotp.BASE_DIR, builtins.input, autotp.us_market_hours)
     sys.stdout = recorder
-    log = autotp.setup_logging(tmp / "logs")
+    log = autotp.setup_logging(tmp / "logs", queued=False)  # lines in order, and --clock can reach them
     if args.clock:
         h, m, s = (int(part) for part in args.clock.split(":"))
         shown = datetime.now().replace(hour=h, minute=m, second=s, microsecond=0).timestamp()

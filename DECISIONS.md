@@ -61,9 +61,11 @@ even after switching to live.
 ### 6. Client order IDs made from the buy
 **Context.** After a timeout or a server error there is no way to tell from the error whether the sell reached
 Webull. Trying again blindly could place it twice.
-**Decision.** The sell's client order ID comes from the buy: `ATP`, a hash of the buy's ID, then `Q` and the filled
-quantity filled so far, with `R1`, `R2` and `R3` added for retries. After an unclear error (no answer, or a server
-error), it looks up the earlier IDs at Webull before trying again. When Webull answers with a refusal, the order
+**Decision.** The sell's client order ID comes from the buy: `ATP`, a hash of the buy's ID, then `Q` and the
+quantity filled so far, then `L1` to `L5` for each take-profit when there are several (version 1.3; one take-profit
+keeps the IDs it always had), with `R1`, `R2` and `R3` added for retries. After an unclear error (no answer, or a
+server error), every later try first looks up the earlier IDs at Webull, and so does a last check before it gives
+up (version 1.3: before, a refusal after an unclear error stopped the look-ups). When Webull answers with a refusal, the order
 definitely wasn't placed, so it tries again after the same short pause, without the look-up, on the 5 or 10-cent
 step (at the same price for SPY, QQQ and IWM). A "too many requests" answer also means nothing was placed, but nothing was wrong with the price either, so
 that try is repeated at the same price.
@@ -109,9 +111,10 @@ switch (decision 5).
 ### 10. No stop-losses, by design
 **Context.** The program's one job is the take-profit. Getting out of a losing trade is a different decision, made
 by hand.
-**Decision.** It only ever places the take-profit sell. It never places, moves or cancels anything else.
-**Consequence.** If the price drops, the position stays open with only the take-profit working. The README says so
-at the top, and again under how it behaves.
+**Decision.** On its own it only ever places take-profit sells. It cancels or sells anything else only when told to,
+with `cancel` or `close`, typed or on a key (decisions 18 to 20, version 1.3). It never places a stop-loss.
+**Consequence.** If the price drops, the position stays open with only the take-profit working until `close` is
+typed or its key pressed. The README says so at the top, and again under how it behaves.
 
 ### 11. A guard for margin accounts
 **Context.** In a margin account a buy can close a short position. A take-profit sell placed after that buy would
@@ -134,16 +137,17 @@ sell, including one placed as part of an `OCO` pair, which has no exits attached
 
 ### 13. One file: Python's standard library plus the Webull SDK, with `Decimal` for prices
 **Context.** It runs on a Windows PC from a double-click, and it should be easy to read and check.
-**Decision.** `autotp.py` holds the whole program in about 1,200 lines. The only dependency is Webull's
+**Decision.** `autotp.py` holds the whole program in about 1,950 lines. The only dependency is Webull's
 `webull-openapi-python-sdk`. Every price is a `Decimal`, never a float.
 **Consequence.** Nothing else to install or keep up to date, and no rounding drift in the price maths: 3.50 + 0.10
 is exactly 3.60.
 
 ### 14. `config.ini` is the one place for settings
 **Context.** The take-profit and the mode change while it runs, and should still be there after a restart.
-**Decision.** `tp 20`, `live` and `dry` rewrite their one line in `config.ini` and keep every comment. Most edits made
-to the file by hand are picked up while it runs (the `[webull]` settings, `use_events` and `allow_margin` are read at
-start), and a broken edit is reported and ignored, keeping the last good settings. If an editor saves the file by
+**Decision.** `tp`, `live` and `dry` rewrite their own lines in `config.ini` and keep every comment (a change to
+two lines, such as going back from several take-profits to one, is a single write). Most edits made
+to the file by hand are picked up while it runs (the `[webull]` settings, `use_events`, `allow_margin`, the keys and
+`key_sounds` are read at start), and a broken edit is reported and ignored, keeping the last good settings. If an editor saves the file by
 replacing it, or it is read half-saved, the current settings stay until the new file is complete (version 1.2).
 **Consequence.** One file holds every setting, and the window says each time it picks up a change.
 
@@ -163,6 +167,69 @@ again at any time.
 
 ### 16. Tests that need no account, run on every push
 **Context.** A change to a program that places orders needs a check that never touches a real account.
-**Decision.** 52 `unittest` tests, most against a fake Webull, and two where Webull's own SDK builds the real order
-request without sending it. GitHub Actions runs them on Windows with Python 3.10 and 3.13 on every push to `main`.
+**Decision.** 92 `unittest` tests, most against a fake Webull, and three where Webull's own SDK builds the real
+requests (a sell, a cancel and the positions list) without sending them. One runs only on Windows: it sends the
+keys listener the same message a key press does. GitHub Actions runs them on Windows with Python 3.10 and 3.13 on every push to `main`.
 **Consequence.** The badge at the top of the README shows whether `main` passes, with no keys stored anywhere.
+
+## Version 1.3: several take-profits, close, cancel and keys
+
+### 17. Several take-profits, with the spare contracts going to the first
+**Context.** One target for every contract means choosing between selling early and holding for more. The wish was
+several targets, each with a share of the contracts and its own amount in dollars or percent. The details were
+decided on 1 Dec 2026: when the contracts don't split evenly, the earlier targets sell more, because securing profit
+comes first; every contract gets a target (no runner left without one); and every target is placed as soon as the
+buy fills.
+**Decision.** `levels` in `config.ini` (or `tp 50% +10, 30% +20, 20% +40`) holds up to five targets. Each target
+gets its share rounded down, and the spare contracts go one each to the first targets: 25 contracts at 50/30/20
+become 13, 7 and 5. The shares must add up to 100%. A percent target is a percent of the fill (`5%`: 3.50 sells at
+3.68). Partial fills are split so the buy as a whole ends up as planned (25 fills of one contract still make 13, 7
+and 5); if the targets are changed between two fills of one buy, the later batch is split on its own. One target in
+dollars stays in `dollars_per_contract`, so a single take-profit works exactly as before, IDs included.
+**Consequence.** A small fill can leave the last targets with nothing (2 contracts at 50/30/20 both go to the first).
+Each target is its own sell with its own ID ending `L1` to `L5`, so one refused target is reported on its own and the
+others still go in. Each target also sends its own Discord message.
+
+### 18. `close` sells at the best bid, with a floor, instead of at the midpoint
+**Context.** The request was a command that closes the position immediately, with a limit at the midpoint or
+whatever closes it fastest. A limit at the midpoint often waits unfilled while the price moves away, which is the
+opposite of immediate. A market order fills at any price, however thin the market.
+**Decision.** `close` cancels its own sells on the position, waits half a second for Webull to free the contracts,
+reads the position again, and places a DAY sell limit for all of it at the last price less `close_floor_percent`
+(20% by default), rounded down to a valid step. A sell limit under the bid sells at the best bid straight away; the
+floor only matters if the price is collapsing. It needs only the positions list, not a paid quote subscription. If
+Webull refuses, it tries three more times over two seconds (the usual cause is contracts a cancelled sell hasn't
+released yet), re-reading the quantity each time. With more than one option position, `close` on its own lists them
+and does nothing; `close 729p` or `close all` says which. It then waits up to 3 seconds and reports the fill.
+**Consequence.** A close fills at the best bid, not the midpoint: on a wide spread that is the price of getting out
+now. If the price falls more than 20% before it fills, the sell waits at the floor and the window says "not filled
+yet". Its ID starts with `ATPX`, so `cancel` can take it down.
+
+### 19. `cancel` and `close` act only on its own sells
+**Context.** Webull's cancel endpoint says "Only orders placed via API are supported", so the program can't cancel
+an order placed in the app.
+**Decision.** It keeps a list of its own working sells (IDs starting `ATP`): each one it places, plus what the
+open-orders list shows on each backup check. `cancel` uses that list, so it cancels without waiting for another call
+to Webull. A cancel that fails (usually because the sell has just filled) is reported, not retried.
+**Consequence.** Sells placed in the app stay. If one of them holds the contracts of a position, `close` is refused
+and says to cancel that sell in the app.
+
+### 20. Keys that work from any window, for a macro pad
+**Context.** The aim is to have `close` and `cancel` on a small macro keyboard, pressed while Webull is in front.
+**Decision.** Windows' `RegisterHotKey`, called through `ctypes`, so nothing extra is installed. F13 runs `close` and
+F14 runs `cancel` by default: those keys aren't on a normal keyboard, and most programmable macro pads can send them.
+`[hotkeys]` in `config.ini` maps any command to any key or combo, except `live`, which is always typed, and except a
+key that would take a letter or a number away from normal typing. A press runs its command once; another press while
+it is still working is ignored, so a double press can't close twice. Typed and pressed commands take turns. A short
+sound follows each press: the usual one, or the error one when the result needs a look.
+**Consequence.** One press closes a trade from anywhere on the PC while the program runs. Keys work on Windows only,
+and a key another program has already taken is reported at start and left out.
+
+### 21. The window's lines go through a queue
+**Context.** In the classic Windows console, clicking into the window and starting to select text pauses every
+program writing to it until the selection ends. With several take-profits, the line after the first sell would hold
+up the next sells.
+**Decision.** Log lines reach the window through a queue and a thread of their own, so the threads that place and
+cancel orders never wait for the window. The log file is written as before.
+**Consequence.** Selecting text in the window no longer holds up a sell. Lines still show as soon as the window is
+free again.

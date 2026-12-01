@@ -4,14 +4,15 @@ Webull auto take-profit.
 
 Watches your Webull Malaysia account. Each time an option BUY fills, it places a
 SELL limit for the contracts that just filled, at your fill price plus your
-take-profit. The take-profit is set in dollars per contract: 10 means $0.10
-above your fill (buy at 3.50, sell at 3.60).
+take-profit. The take-profit is set in dollars per contract (10 means $0.10
+above your fill: buy at 3.50, sell at 3.60) or in percent of the fill (5%), and
+the contracts can be split across several take-profits (50% +10, 50% +20).
 
     python autotp.py            run with the settings in config.ini
     python autotp.py --check    connect, show your account, then exit
     python autotp.py --tp 20    set $20 a contract (saved to config.ini), then run
 
-While it runs, type:  tp 20 | status | pause | resume | live | dry | help | quit
+While it runs, type:  tp 20 | cancel | close | status | pause | resume | live | dry | help | quit
 """
 
 from __future__ import annotations
@@ -33,18 +34,27 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 BASE_DIR = Path(__file__).resolve().parent
 D = Decimal
 CENT = D("0.01")
+MAX_LEVELS = 5
+FILE_ONLY = {"file_only": True}   # log extra: the log file only (the reply already shows in the window)
 
 HELP = """Commands:
   tp 20      take-profit of $20 a contract ($0.20 above your fill). Any amount works.
-  status     what it's doing and what it has placed today
+  tp 5%      take-profit of 5% above your fill price.
+  tp 50% +10, 30% +20, 20% +40
+             several take-profits: each share of the contracts gets its own target ($ or %).
+             The shares add up to 100%; spare contracts go to the first targets.
+  cancel     cancel every open sell it placed (cancel 729p: just that contract)
+  close      cancel those sells and sell the position now, at the best bid
+             (close 729p: just that contract; close all: every option you hold)
+  status     what it's doing, what it has placed since it started, and its keys
   pause      stop placing take-profits (fills are skipped, not queued)
   resume     start placing them again
   live       place real sell orders
@@ -72,15 +82,37 @@ class Settings:
     coarse_ticks: frozenset = frozenset({"SPX", "SPXW", "NDX", "NDXP", "RUT", "RUTW", "VIX", "VIXW"})
     discord_webhook: str = ""
     allow_margin: bool = False
+    tp_levels: tuple = ()             # several take-profits or a percent one; empty = tp_dollars alone
+    close_floor: Decimal = D("20")    # close sells' limit: this percent below the last price
+    hotkeys: tuple = (("close", "F13"), ("cancel", "F14"))   # (command, key): keys that work from any window
+    key_sounds: bool = True
 
     @property
     def live(self) -> bool:
         return self.mode == "live"
 
 
+@dataclass(frozen=True)
+class TpLevel:
+    """One take-profit: a share of the contracts and its target."""
+    share: Decimal          # percent of the contracts (all levels add up to 100)
+    amount: Decimal         # dollars a contract, or a percent of the fill price
+    percent: bool = False
+
+    def offset(self, fill: Decimal) -> Decimal:
+        """How far above the fill this target is, per share."""
+        return fill * self.amount / 100 if self.percent else self.amount / 100
+
+    def spec(self) -> str:
+        return f"+{fmt_dollars(self.amount)}%" if self.percent else f"+{fmt_dollars(self.amount)}"
+
+    def words(self) -> str:
+        return f"+{fmt_dollars(self.amount)}%" if self.percent else f"+${fmt_dollars(self.amount)}"
+
+
 def parse_tp(text) -> Decimal:
     """Take-profit in dollars per contract, e.g. '20', '$20', '12.5'."""
-    cleaned = str(text).strip().lstrip("$").replace(",", "")
+    cleaned = str(text).strip().lstrip("+").lstrip("$").replace(",", "")
     try:
         value = D(cleaned)
     except InvalidOperation:
@@ -88,6 +120,104 @@ def parse_tp(text) -> Decimal:
     if not value.is_finite() or value < 1 or value > 1000:
         raise ValueError("Take-profit must be between $1 and $1,000 a contract.")
     return value
+
+
+def parse_target(text) -> Tuple[Decimal, bool]:
+    """One target: '+10', '10', '$10' (dollars a contract) or '+5%', '5%' (percent of the fill)."""
+    t = str(text).strip()
+    if not t.endswith("%"):
+        return parse_tp(t), False
+    try:
+        value = D(t[:-1].strip().lstrip("+"))
+    except InvalidOperation:
+        raise ValueError(f"'{text}' isn't a percent. Type it like: tp 5%")
+    if not value.is_finite() or value <= 0 or value > 1000:
+        raise ValueError("A percent take-profit must be above 0% and at most 1000%.")
+    return value, True
+
+
+TARGET_RE = re.compile(r"^\+?\$?\d+(?:\.\d+)?%?$")                          # +10, $10, 10, +5%, 5%
+LEVEL_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*%\s*(?:@|at)?\s*(\S.*)$", re.IGNORECASE)   # 50% +10, 50% at +5%
+
+
+def parse_levels(text: str) -> Tuple[TpLevel, ...]:
+    """'10', '5%', or several like '50% +10, 30% +20, 20% +40' (shares must add up to 100%)."""
+    raw = (text or "").strip()
+    if not raw:
+        return ()
+    parts = [p.strip() for p in re.split(r"[,;]", raw) if p.strip()]
+    if len(parts) > MAX_LEVELS:
+        raise ValueError(f"At most {MAX_LEVELS} take-profits.")
+    if len(parts) == 1 and TARGET_RE.match(parts[0].replace(" ", "")):
+        amount, percent = parse_target(parts[0].replace(" ", ""))
+        return (TpLevel(D(100), amount, percent),)
+    if len(parts) == 1 and "%" not in parts[0]:
+        raise ValueError(f"'{parts[0]}' isn't a dollar amount or a percent. "
+                         f"Type it like: tp 20, tp 5%, or tp 50% +10, 50% +20")
+    levels = []
+    for part in parts:
+        m = LEVEL_RE.match(part)
+        target = m.group(2).replace(" ", "") if m else ""
+        if not m or not TARGET_RE.match(target):
+            raise ValueError(f"'{part}' should be a share then its target, like: 50% +10 "
+                             f"(with commas between take-profits).")
+        share = D(m.group(1))
+        if share <= 0 or share > 100:
+            raise ValueError(f"'{m.group(1)}%' isn't a share between 0% and 100%.")
+        amount, percent = parse_target(target)
+        levels.append(TpLevel(share, amount, percent))
+    total = sum(level.share for level in levels)
+    if total != 100:
+        raise ValueError(f"The shares add up to {fmt_dollars(total)}%. They need to make 100%, so every contract "
+                         f"gets a take-profit.")
+    return tuple(levels)
+
+
+def levels_spec(levels: Tuple[TpLevel, ...]) -> str:
+    """How levels are written in config.ini."""
+    if len(levels) == 1:
+        return levels[0].spec().lstrip("+")
+    return ", ".join(f"{fmt_dollars(lv.share)}% {lv.spec()}" for lv in levels)
+
+
+def effective_levels(s: Settings) -> Tuple[TpLevel, ...]:
+    return s.tp_levels or (TpLevel(D(100), s.tp_dollars),)
+
+
+def describe_tp(s: Settings) -> str:
+    levels = effective_levels(s)
+    if len(levels) == 1:
+        lv = levels[0]
+        if lv.percent:
+            return f"{fmt_dollars(lv.amount)}% above your fill"
+        return f"${fmt_dollars(lv.amount)} a contract (${lv.amount / 100:.2f} above your fill)"
+    parts = [f"{fmt_dollars(lv.share)}% at {lv.words()}" for lv in levels]
+    return ", ".join(parts) + " (spare contracts go to the first)"
+
+
+def split_qty(qty: Decimal, levels: Tuple[TpLevel, ...]) -> List[Decimal]:
+    """Contracts for each level. Each gets its share rounded down; the spare ones go to the first
+    levels, so more is sold at the nearest targets."""
+    n = int(qty)
+    counts = [int(n * lv.share // 100) for lv in levels]
+    spare = n - sum(counts)
+    for i in range(spare):
+        counts[i % len(counts)] += 1
+    return [D(c) for c in counts]
+
+
+def split_more(done: List[Decimal], batch: Decimal, levels: Tuple[TpLevel, ...]) -> List[Decimal]:
+    """Contracts for each level from a further fill of the same buy, so that over all its fills the
+    buy is split the way split_qty would split the whole of it. `done` is what each level has so far."""
+    want = split_qty(sum(done, D(0)) + batch, levels)
+    counts, left = [], batch
+    for w, d in zip(want, done):
+        take = min(max(w - d, D(0)), left)
+        counts.append(take)
+        left -= take
+    if left > 0:  # only if the levels already went past their share
+        counts[0] += left
+    return counts
 
 
 def fmt_dollars(value: Decimal) -> str:
@@ -113,6 +243,59 @@ def _bool(text: str, default: bool) -> bool:
     if not t:
         return default
     return t in ("1", "true", "yes", "on", "y")
+
+
+# Keys that work from any window (Windows' RegisterHotKey): modifiers and key codes.
+MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
+KEY_MODS = {"CTRL": MOD_CONTROL, "CONTROL": MOD_CONTROL, "ALT": MOD_ALT, "SHIFT": MOD_SHIFT, "WIN": MOD_WIN}
+KEY_CODES = {f"F{n}": 0x6F + n for n in range(1, 25)}
+KEY_CODES.update({chr(c): c for c in range(ord("A"), ord("Z") + 1)})
+KEY_CODES.update({str(n): 0x30 + n for n in range(10)})
+KEY_CODES.update({f"NUM{n}": 0x60 + n for n in range(10)})
+KEY_CODES.update({"PAUSE": 0x13, "SCROLLLOCK": 0x91, "INSERT": 0x2D, "DELETE": 0x2E, "HOME": 0x24, "END": 0x23,
+                  "PAGEUP": 0x21, "PAGEDOWN": 0x22, "SPACE": 0x20, "LEFT": 0x25, "UP": 0x26, "RIGHT": 0x27,
+                  "DOWN": 0x28})
+KEYS_ON_THEIR_OWN = {f"F{n}" for n in range(1, 25)} | {"PAUSE", "SCROLLLOCK"}   # fine without Ctrl or Alt
+KEY_COMMANDS = {"close", "cancel", "tp", "takeprofit", "take-profit", "status", "pause", "resume", "dry", "dry-run",
+                "dryrun", "help", "quit", "exit", "stop"}
+
+
+def parse_hotkey(text: str) -> Tuple[int, int]:
+    """'F13' or 'Ctrl+Alt+Shift+C' -> (modifiers, Windows key code)."""
+    parts = [p.strip().upper().replace(" ", "") for p in str(text).split("+")]
+    key = parts[-1].replace("NUMPAD", "NUM")
+    mods = 0
+    for p in parts[:-1]:
+        if p not in KEY_MODS:
+            raise ValueError(f"'{p.title()}' in '{text}' isn't Ctrl, Alt, Shift or Win.")
+        mods |= KEY_MODS[p]
+    if key not in KEY_CODES:
+        raise ValueError(f"'{text}' isn't a key it knows. Use F13 to F24, or a combo like Ctrl+Alt+Shift+C.")
+    if not mods & (MOD_CONTROL | MOD_ALT | MOD_WIN) and key not in KEYS_ON_THEIR_OWN:
+        raise ValueError(f"'{text}' would take that key away from your typing in every program. "
+                         f"Use F13 to F24, or add Ctrl or Alt, like Ctrl+Alt+Shift+C.")
+    return mods, KEY_CODES[key]
+
+
+def parse_hotkeys(items) -> tuple:
+    """The [hotkeys] section: 'command = key' lines, two keys for one command separated by a comma."""
+    out, used = [], {}
+    for command, value in items:
+        command = " ".join(command.split()).lower()
+        first = command.split(" ")[0]
+        if first == "live":
+            raise ValueError("live can't be on a key: type it in the window, so going live is always deliberate.")
+        if first not in KEY_COMMANDS and not re.match(r"[+$]*\d", first):
+            raise ValueError(f"'{command}' in [hotkeys] isn't a command (close, cancel, tp 20, pause...).")
+        for key in (k.strip() for k in (value or "").split(",")):
+            if not key:
+                continue
+            combo = parse_hotkey(key)
+            if combo in used:
+                raise ValueError(f"{key} is set for both {used[combo]} and {command}.")
+            used[combo] = command
+            out.append((command, key))
+    return tuple(out)
 
 
 class SettingsStore:
@@ -153,7 +336,15 @@ class SettingsStore:
             poll = max(0.5, float(poll_text))
         except ValueError:
             raise ValueError(f"poll_seconds must be a number, not '{poll_text}'")
+        floor_text = g("advanced", "close_floor_percent", "20") or "20"
+        try:
+            close_floor = D(floor_text)
+        except InvalidOperation:
+            raise ValueError(f"close_floor_percent must be a number, not '{floor_text}'")
+        if not close_floor.is_finite() or not 1 <= close_floor <= 90:
+            raise ValueError("close_floor_percent must be between 1 and 90")
         defaults = Settings()
+        hotkeys = parse_hotkeys(cp.items("hotkeys")) if cp.has_section("hotkeys") else defaults.hotkeys
         new = Settings(
             app_key=g("webull", "app_key"),
             app_secret=g("webull", "app_secret"),
@@ -169,6 +360,10 @@ class SettingsStore:
             coarse_ticks=_symbols(g("advanced", "coarse_ticks", ",".join(sorted(defaults.coarse_ticks)))),
             discord_webhook=g("advanced", "discord_webhook"),
             allow_margin=_bool(g("advanced", "allow_margin"), False),
+            tp_levels=parse_levels(g("take_profit", "levels")),
+            close_floor=close_floor,
+            hotkeys=hotkeys,
+            key_sounds=_bool(g("advanced", "key_sounds"), True),
         )
         with self._lock:
             self.settings = new
@@ -180,39 +375,50 @@ class SettingsStore:
 
     def save_value(self, section: str, key: str, value: str) -> None:
         """Change one `key = value` line in place, keeping every comment."""
+        self.save_values(section, {key: value})
+
+    def save_values(self, section: str, values: Dict[str, str]) -> None:
+        """Change several lines of one section in a single write, so nothing sees half the change."""
         with self._lock:
             text = self.path.read_text(encoding="utf-8")
-            lines = text.splitlines(keepends=True)
-            current = None
-            section_end = None
-            pattern = re.compile(r"^(\s*" + re.escape(key) + r"\s*=[ \t]*)([^;#\r\n]*?)([ \t]*(?:[;#].*)?)(\r?\n)?$")
-            for i, line in enumerate(lines):
-                header = re.match(r"^\s*\[([^\]]+)\]", line)
-                if header:
-                    if current == section and section_end is None:
-                        section_end = i
-                    current = header.group(1).strip().lower()
-                    continue
-                if current == section:
-                    m = pattern.match(line)
-                    if m:
-                        lines[i] = f"{m.group(1)}{value}{m.group(3) or ''}{m.group(4) or ''}"
-                        break
-            else:
-                newline = "\r\n" if "\r\n" in text else "\n"
-                entry = f"{key} = {value}{newline}"
-                if current == section and section_end is None:
-                    if lines and not lines[-1].endswith(("\n", "\r")):
-                        lines[-1] += newline
-                    lines.append(entry)
-                elif section_end is not None:
-                    lines.insert(section_end, entry)
-                else:
-                    if lines and not lines[-1].endswith(("\n", "\r")):
-                        lines[-1] += newline
-                    lines.append(f"{newline}[{section}]{newline}{entry}")
-            self.path.write_text("".join(lines), encoding="utf-8")
+            for key, value in values.items():
+                text = self._set_line(text, section, key, value)
+            self.path.write_text(text, encoding="utf-8")
             self.reload(force=True)
+
+    @staticmethod
+    def _set_line(text: str, section: str, key: str, value: str) -> str:
+        lines = text.splitlines(keepends=True)
+        current = None
+        section_end = None
+        # key, old value, then any spaces and inline comment (kept), then the line ending (kept)
+        pattern = re.compile(r"^(\s*" + re.escape(key) + r"\s*=)[ \t]*?([^;#\r\n]*?)([ \t]*(?:[;#].*)?)(\r?\n)?$")
+        for i, line in enumerate(lines):
+            header = re.match(r"^\s*\[([^\]]+)\]", line)
+            if header:
+                if current == section and section_end is None:
+                    section_end = i
+                current = header.group(1).strip().lower()
+                continue
+            if current == section:
+                m = pattern.match(line)
+                if m:
+                    lines[i] = f"{m.group(1)}{' ' + value if value else ''}{m.group(3) or ''}{m.group(4) or ''}"
+                    break
+        else:
+            newline = "\r\n" if "\r\n" in text else "\n"
+            entry = f"{key} = {value}".rstrip() + newline
+            if current == section and section_end is None:
+                if lines and not lines[-1].endswith(("\n", "\r")):
+                    lines[-1] += newline
+                lines.append(entry)
+            elif section_end is not None:
+                lines.insert(section_end, entry)
+            else:
+                if lines and not lines[-1].endswith(("\n", "\r")):
+                    lines[-1] += newline
+                lines.append(f"{newline}[{section}]{newline}{entry}")
+        return "".join(lines)
 
 
 # --------------------------------------------------------------------------
@@ -234,9 +440,11 @@ def round_to_tick(price: Decimal, tick: Decimal, how: str) -> Decimal:
     return (steps * tick).quantize(CENT)
 
 
-def target_price(fill: Decimal, s: Settings, underlying: str, coarse: bool = False) -> Decimal:
+def target_price(fill: Decimal, s: Settings, underlying: str, coarse: bool = False,
+                 level: Optional[TpLevel] = None) -> Decimal:
     """Fill price + take-profit, on a valid price step, never at or below the fill."""
-    raw = fill + s.tp_dollars / 100
+    level = level or TpLevel(D(100), s.tp_dollars)
+    raw = fill + level.offset(fill)
     tick = tick_size(underlying, raw, s, coarse)
     target = round_to_tick(raw, tick, s.rounding)
     final_tick = tick_size(underlying, target, s, coarse)
@@ -245,6 +453,16 @@ def target_price(fill: Decimal, s: Settings, underlying: str, coarse: bool = Fal
     if target <= fill:
         target = round_to_tick(fill + final_tick, final_tick, "up")
     return target
+
+
+def close_price(last: Decimal, s: Settings, underlying: str) -> Decimal:
+    """Limit for a close: close_floor percent below the last price, rounded down to a valid step.
+    A sell limit below the bid sells at the best bid straight away; the limit only stops it
+    selling far lower if the price is collapsing."""
+    raw = last * (100 - s.close_floor) / 100
+    tick = tick_size(underlying, raw, s)
+    steps = (raw / tick).to_integral_value(rounding=ROUND_FLOOR)
+    return max(tick, (steps * tick).quantize(CENT))
 
 
 def fmt_price(p: Optional[Decimal]) -> str:
@@ -260,6 +478,13 @@ def fmt_qty(q: Decimal) -> str:
 # --------------------------------------------------------------------------
 
 OCC_RE = re.compile(r"^([A-Z]{1,6})(\d{2})(\d{2})(\d{2})([CP])(\d{8})$")
+
+
+def option_root(symbol: str) -> str:
+    """The underlying of an option symbol: 'SPY', 'SPY261201P00729000' and 'SPY   261201P00729000' give 'SPY'."""
+    s = (symbol or "").upper().replace(" ", "")
+    m = OCC_RE.match(s) or re.match(r"^([A-Z]{1,6})\d{6}[CP]\d", s)
+    return m.group(1) if m else s
 
 
 @dataclass
@@ -345,7 +570,7 @@ def parse_order(raw) -> Optional[OptionOrder]:
         right = str(leg.get("option_type") or "").upper()
         strike = str(leg.get("strike_price") or "")
         expiry = str(leg.get("option_expire_date") or "")
-        underlying = str(leg.get("symbol") or raw.get("symbol") or "").upper()
+        underlying = option_root(str(leg.get("symbol") or raw.get("symbol") or ""))
     else:
         m = OCC_RE.match(str(raw.get("symbol") or "").upper())
         if not m:
@@ -392,11 +617,86 @@ def parse_order(raw) -> Optional[OptionOrder]:
     )
 
 
-def tp_client_order_id(buy_key: str, filled_qty: Decimal, attempt: int = 0) -> str:
-    """Same buy + same filled amount always gives the same ID, so Webull can't get it twice."""
+def tp_client_order_id(buy_key: str, filled_qty: Decimal, attempt: int = 0, level: int = 0) -> str:
+    """Same buy + same filled amount (+ same take-profit level) always gives the same ID, so Webull
+    can't get it twice. Level 0 is a single take-profit, which keeps the IDs it always had."""
     digest = hashlib.sha1(buy_key.encode("utf-8")).hexdigest()[:18].upper()
-    base = f"ATP{digest}Q{int(filled_qty)}"
+    base = f"ATP{digest}Q{int(filled_qty)}" + (f"L{level}" if level else "")
     return base if attempt == 0 else f"{base}R{attempt}"
+
+
+def close_client_order_id(contract: "OptionOrder", qty: Decimal, attempt: int = 0,
+                          now: Optional[datetime] = None) -> str:
+    """A close sell's ID. It starts with ATP too, so `cancel` can cancel a close that hasn't filled."""
+    stamp = (now or datetime.now(timezone.utc)).strftime("%y%m%d%H%M%S")
+    digest = hashlib.sha1(f"{contract.label}|{qty}".encode("utf-8")).hexdigest()[:8].upper()
+    return f"ATPX{stamp}{digest}{attempt}"
+
+
+def same_contract(a: "OptionOrder", b: "OptionOrder") -> bool:
+    return (a.underlying == b.underlying and a.right == b.right and a.expiry == b.expiry
+            and _dec(a.strike) == _dec(b.strike))
+
+
+def contract_matcher(arg: str) -> Optional[Callable[["OptionOrder"], bool]]:
+    """'729p', '729 put', 'spy 729.5c' or an OCC symbol (SPY261130P00729000). '' or 'all' = everything."""
+    a = (arg or "").strip().upper()
+    if a in ("", "ALL"):
+        return None
+    occ = OCC_RE.match(a.replace(" ", ""))
+    if occ:
+        underlying, right = occ.group(1), "CALL" if occ.group(5) == "C" else "PUT"
+        expiry = f"20{occ.group(2)}-{occ.group(3)}-{occ.group(4)}"
+        strike = D(occ.group(6)) / 1000
+        return lambda o: (o.underlying == underlying and o.right == right and o.expiry == expiry
+                          and _dec(o.strike) == strike)
+    m = re.fullmatch(r"(?:([A-Z]{1,6})\s+)?\$?(\d+(?:\.\d+)?)\s*(C|P|CALL|PUT)S?", a)
+    if not m:
+        raise ValueError(f"Which contract? Type it like 729p or 731 call (or 'all'), not '{arg.strip()}'.")
+    underlying = m.group(1)
+    strike = D(m.group(2))
+    right = "CALL" if m.group(3).startswith("C") else "PUT"
+    return lambda o: ((not underlying or o.underlying == underlying) and o.right == right
+                      and _dec(o.strike) == strike)
+
+
+@dataclass
+class Holding:
+    """An option position (from Webull's positions list)."""
+    contract: "OptionOrder"
+    qty: Decimal
+    last: Optional[Decimal]
+
+
+def parse_position(raw) -> Optional[Holding]:
+    """A long single-leg option position, or None for anything else."""
+    if not isinstance(raw, dict) or str(raw.get("instrument_type") or "").upper() != "OPTION":
+        return None
+    legs = raw.get("legs") or []
+    if not isinstance(legs, list) or len(legs) != 1 or not isinstance(legs[0], dict):
+        return None
+    leg = legs[0]
+    right = str(leg.get("option_type") or "").upper()
+    strike = _dec(leg.get("option_exercise_price") or leg.get("strike_price"))
+    expiry = str(leg.get("option_expire_date") or "")
+    symbol = str(leg.get("symbol") or raw.get("symbol") or "").upper().replace(" ", "")
+    occ = OCC_RE.match(symbol)
+    if occ and not (right and strike and expiry):  # the option's details from its symbol code
+        right = right or ("CALL" if occ.group(5) == "C" else "PUT")
+        strike = strike or D(occ.group(6)) / 1000
+        expiry = expiry or f"20{occ.group(2)}-{occ.group(3)}-{occ.group(4)}"
+    underlying = option_root(symbol)
+    # The top-level quantity is the whole position; the leg's is only what no order is holding.
+    qty = _dec(raw.get("quantity") if raw.get("quantity") not in (None, "") else leg.get("quantity"))
+    if right not in ("CALL", "PUT") or strike is None or strike <= 0 or not expiry or not underlying \
+            or qty is None or qty <= 0:
+        return None
+    strike_text = f"{strike:.2f}" if strike == strike.quantize(CENT) else format(strike.normalize(), "f")
+    contract = OptionOrder(key=f"POS{raw.get('position_id') or ''}", client_order_id="", order_id="", side="SELL",
+                           status="", underlying=underlying, strike=strike_text, expiry=expiry, right=right,
+                           total_qty=qty, filled_qty=D(0), avg_price=None, limit_price=None)
+    last = _dec(raw.get("last_price"))
+    return Holding(contract, qty, last if last is not None and last > 0 else None)
 
 
 # --------------------------------------------------------------------------
@@ -505,7 +805,8 @@ class WebullBroker:
     }
 
     # Webull's published limits for the order look-ups: each allows 2 calls in any 2 seconds.
-    LIMITS = {"open": (2, 2.0), "history": (2, 2.0), "detail": (2, 2.0)}
+    # Cancels and the positions list have no published limit: these are kept modest.
+    LIMITS = {"open": (2, 2.0), "history": (2, 2.0), "detail": (2, 2.0), "cancel": (3, 1.0), "positions": (2, 2.0)}
 
     def __init__(self, settings: Settings, base_dir: Path, trade_client=None):
         self.settings = settings
@@ -587,6 +888,16 @@ class WebullBroker:
                              wait=wait, reserve=reserve)
         orders = flatten_orders(data)
         return orders[0] if orders else None
+
+    def cancel_order(self, account_id: str, client_order_id: str, wait: float = 5.0) -> None:
+        """Webull can only cancel orders that were placed through the API."""
+        self._limited("cancel", self.tc.order_v3.cancel_order, account_id, client_order_id, wait=wait)
+
+    def positions(self, account_id: str, wait: float = 5.0) -> List[dict]:
+        data = self._limited("positions", self.tc.account_v2.get_account_position, account_id, wait=wait)
+        if isinstance(data, dict):
+            data = data.get("data") or data.get("positions") or data.get("holdings") or []
+        return [p for p in (data or []) if isinstance(p, dict)]
 
     def place_sell_limit(self, account_id: str, order: OptionOrder, qty: Decimal, price: Decimal,
                          client_order_id: str, close_intent: bool) -> dict:
@@ -670,6 +981,21 @@ class LedgerEntry:
     avg: Optional[Decimal] = None        # Webull's average fill price when `covered` was last updated
     label: str = ""
     seen: float = field(default_factory=time.time)
+    plan: str = ""                                          # the take-profit levels its fills were split over
+    per_level: List[Decimal] = field(default_factory=list)  # contracts given to each of those levels so far
+
+    def split(self, batch: Decimal, levels: Tuple[TpLevel, ...]) -> List[Decimal]:
+        """This batch's contracts for each level. Over a buy's partial fills the levels end up with the
+        split the whole buy would have had; if the levels were changed in between, the batch is split
+        on its own."""
+        plan = levels_spec(levels)
+        if plan == self.plan and len(self.per_level) == len(levels):
+            counts = split_more(self.per_level, batch, levels)
+            self.per_level = [a + b for a, b in zip(self.per_level, counts)]
+        else:
+            counts = split_qty(batch, levels)
+            self.plan, self.per_level = plan, list(counts)
+        return counts
 
 
 class TakeProfitEngine:
@@ -678,6 +1004,8 @@ class TakeProfitEngine:
     EVENT_RETRY = (0.0, 0.3, 0.7)   # a fill alert's order look-up: Webull's record can lag the alert a moment
     CLOSED_GRACE = 2.5              # seconds for recent orders to show a closed order before looking it up
     OWN_EXITS = ("OTO", "OTOCO")    # bracket orders: the buy brings its own take-profit or stop-loss
+    CLOSE_RETRY = (0.0, 0.5, 0.5, 1.0)   # a close's tries: Webull can take a moment to free cancelled sells
+    CLOSE_FILL_WAIT = 3.0           # seconds a close waits to report its fill
 
     def __init__(self, broker, store: SettingsStore, account_id: str, close_intent: bool,
                  notifier: Notifier, log: logging.Logger, sleep: Callable[[float], None] = time.sleep):
@@ -691,6 +1019,10 @@ class TakeProfitEngine:
         self.lock = threading.RLock()
         self.ledger: Dict[str, LedgerEntry] = {}
         self.working: Dict[str, OptionOrder] = {}
+        self.open_sells: Dict[str, OptionOrder] = {}   # its own open sells, so cancel and close don't wait
+        self._sell_times: Dict[str, float] = {}          # when it placed each one
+        self.command_lock = threading.Lock()             # one cancel or close at a time
+        self.keys_text = ""                              # keys that work from any window, for status
         self.gone: Dict[str, Tuple[OptionOrder, float]] = {}   # left the open list, not yet in recent orders
         self._turn = False
         self.executor = None  # main() sets a thread pool, so two fills at once don't queue behind each other
@@ -710,7 +1042,9 @@ class TakeProfitEngine:
 
     def baseline(self, lookback_hours: int = 24) -> Tuple[int, int]:
         """Everything already filled before startup is left alone."""
-        opens = [o for o in map(parse_order, self.broker.open_orders(self.account_id)) if o and o.side == "BUY"]
+        everything = [o for o in map(parse_order, self.broker.open_orders(self.account_id)) if o]
+        self._remember_sells(everything)
+        opens = [o for o in everything if o.side == "BUY"]
         since = self.started - timedelta(hours=lookback_hours)
         history = [o for o in map(parse_order, self.broker.orders_since(self.account_id, since, max_pages=30))
                    if o and o.side == "BUY"]
@@ -743,6 +1077,7 @@ class TakeProfitEngine:
         if order is None or order.side != "BUY":
             return None
         s = self.s
+        levels = effective_levels(s)
         with self.lock:
             entry = self.ledger.get(order.key)
             if entry is None:
@@ -753,6 +1088,7 @@ class TakeProfitEngine:
                 return None
             batch_qty = order.filled_qty - entry.covered
             fill = self._batch_price(entry, order)
+            counts = entry.split(batch_qty, levels) if len(levels) > 1 else [batch_qty]
             entry.covered, entry.avg = order.filled_qty, order.avg_price  # claimed: no other trigger can double it
             paused = self.paused
 
@@ -776,24 +1112,40 @@ class TakeProfitEngine:
             self._fail(what, "Webull didn't report a fill price", order, batch_qty, None)
             return "failed"
 
-        target = target_price(fill, s, order.underlying)
-        summary = f"{what} bought @ {fmt_price(fill)} -> sell @ {fmt_price(target)}"
+        if len(levels) == 1:
+            return self._sell(order, batch_qty, fill, levels[0], 0, "")
+        results = []
+        for number, (level, qty) in enumerate(zip(levels, counts), start=1):
+            if qty > 0:  # a small fill can leave the last levels with nothing
+                results.append(self._sell(order, qty, fill, level, number, f" ({number} of {len(levels)})"))
+        if "failed" in results:
+            return "failed"
+        return "dry-run" if results and all(r == "dry-run" for r in results) else "placed"
+
+    def _sell(self, order: OptionOrder, qty: Decimal, fill: Decimal, level: TpLevel, number: int, tag: str) -> str:
+        """One take-profit sell: the whole batch, or one level's share of it (number > 0)."""
+        s = self.s
+        what = f"{fmt_qty(qty)} x {order.label}"
+        target = target_price(fill, s, order.underlying, level=level)
+        summary = f"{what} bought @ {fmt_price(fill)} -> sell @ {fmt_price(target)}{tag}"
         if not s.live:
             self.dry_runs += 1
             self.last_action = f"DRY RUN {summary}"
             self.log.info("DRY RUN, would place: SELL %s", summary)
             return "dry-run"
 
-        ok, price, info = self._place_with_retry(order, batch_qty, fill, target)
+        ok, price, info = self._place_with_retry(order, qty, fill, target, number, level)
         if ok:
             with self.lock:
                 self.placed += 1
-            summary = f"{what} bought @ {fmt_price(fill)} -> sell @ {fmt_price(price)}"
+            if info.startswith("ATP"):
+                self._track_sell(info, order, qty, price)
+            summary = f"{what} bought @ {fmt_price(fill)} -> sell @ {fmt_price(price)}{tag}"
             self.last_action = f"{summary} ({datetime.now().strftime('%H:%M:%S')})"
             self.log.info("PLACED: SELL %s", summary)
             self.notifier.send(f"Take-profit placed: SELL {summary}")
             return "placed"
-        self._fail(what, info, order, batch_qty, target)
+        self._fail(what + tag, info, order, qty, target)
         return "failed"
 
     def _fail(self, what: str, reason: str, order: OptionOrder, qty: Decimal, target: Optional[Decimal]) -> None:
@@ -805,43 +1157,51 @@ class TakeProfitEngine:
         self.log.error(message)
         self.notifier.send(f"WARNING: {message}")
 
-    def _exists(self, order: OptionOrder, attempts: int) -> bool:
-        """After an unclear error, check whether an earlier try actually reached Webull."""
+    def _exists(self, order: OptionOrder, attempts: int, level: int = 0) -> Optional[str]:
+        """After an unclear error, check whether an earlier try actually reached Webull. Returns its ID."""
         for i in range(attempts):
-            coid = tp_client_order_id(order.key, order.filled_qty, i)
+            coid = tp_client_order_id(order.key, order.filled_qty, i, level)
             try:
                 found = self.broker.order_detail(self.account_id, coid)
             except BrokerError:
                 continue
             if found and str(found.get("status") or "").upper() not in ("FAILED", ""):
-                return True
-        return False
+                return coid
+        return None
 
-    def _place_with_retry(self, order: OptionOrder, qty: Decimal, fill: Decimal,
-                          target: Decimal) -> Tuple[bool, Decimal, str]:
+    def _place_with_retry(self, order: OptionOrder, qty: Decimal, fill: Decimal, target: Decimal,
+                          number: int = 0, level: Optional[TpLevel] = None) -> Tuple[bool, Decimal, str]:
         if order.underlying in self.s.penny_all_prices:
             coarse = target  # 1-cent steps at every price, so a refusal isn't about the step
         else:
-            coarse = target_price(fill, self.s, order.underlying, coarse=True)
+            coarse = target_price(fill, self.s, order.underlying, coarse=True, level=level)
         price = target
         reason = "unknown error"
         uncertain = False
         for attempt, delay in enumerate(self.RETRY_DELAYS):
             if delay:
                 self.sleep(delay)
-            if uncertain and self._exists(order, attempt):
-                return True, price, "placed"
-            coid = tp_client_order_id(order.key, order.filled_qty, attempt)
+            if uncertain:
+                found = self._exists(order, attempt, number)
+                if found:
+                    return True, price, found
+            coid = tp_client_order_id(order.key, order.filled_qty, attempt, number)
             try:
                 self.broker.place_sell_limit(self.account_id, order, qty, price, coid, self.close_intent)
                 return True, price, coid
             except BrokerError as err:
                 reason = str(err) or "rejected"
-                uncertain = not (err.rejected or err.busy)  # "too many requests" means nothing was placed
+                # An unclear error (no answer) may still have placed it; a refusal or "too many
+                # requests" placed nothing. Once unclear, every later try checks first.
+                uncertain = uncertain or not (err.rejected or err.busy)
                 self.log.warning("Webull didn't take the sell for %s x %s @ %s (try %d): %s",
                                  fmt_qty(qty), order.label, fmt_price(price), attempt + 1, reason)
                 if err.rejected and price != coarse:
                     price = coarse  # maybe this contract moves in 5 or 10 cent steps
+        if uncertain:
+            found = self._exists(order, len(self.RETRY_DELAYS), number)
+            if found:
+                return True, price, found
         return False, price, reason
 
     def on_event(self, payload) -> None:
@@ -909,9 +1269,20 @@ class TakeProfitEngine:
         self._check_closed(wait=0, after=self.CLOSED_GRACE)
         self._prune()
 
+    def _remember_sells(self, orders: List[OptionOrder]) -> None:
+        """Its own sells still working at Webull, from the latest open-orders list. A sell placed in
+        the last few seconds is kept even if this list was fetched just before it went in."""
+        now = time.monotonic()
+        with self.lock:
+            fresh = {k: o for k, o in self.open_sells.items() if now - self._sell_times.get(k, 0) < 5}
+            listed = {o.client_order_id: o for o in orders
+                      if o.side == "SELL" and o.client_order_id.startswith("ATP") and o.filled_qty < o.total_qty}
+            self.open_sells = {**fresh, **listed}
+
     def _check_open(self, wait: float = 5.0) -> None:
-        opens = [o for o in map(parse_order, self.broker.open_orders(self.account_id, wait=wait))
-                 if o and o.side == "BUY"]
+        everything = [o for o in map(parse_order, self.broker.open_orders(self.account_id, wait=wait)) if o]
+        self._remember_sells(everything)
+        opens = [o for o in everything if o.side == "BUY"]
         open_keys = {o.key for o in opens}
         for o in opens:
             self.working[o.key] = o
@@ -947,6 +1318,195 @@ class TakeProfitEngine:
             for key in [k for k, e in self.ledger.items() if e.seen < cutoff and k not in self.working]:
                 del self.ledger[key]
 
+    # -- cancel and close (only when you type them) ---------------------------
+
+    def cancel_sells(self, arg: str = "") -> str:
+        """Cancel its own open sells: all of them, or one contract's. Your own sells from the app are
+        left alone (Webull can only cancel orders placed through the API)."""
+        match = contract_matcher(arg)
+        with self.lock:
+            sells = [o for o in self.open_sells.values() if match is None or match(o)]
+        which = "" if match is None else " for that contract"
+        if not sells:
+            return f"No open sells from Auto TP{which} to cancel."
+        listed = ", ".join(f"{fmt_qty(o.total_qty - o.filled_qty)} x {o.label} @ {fmt_price(o.limit_price)}"
+                           for o in sells)
+        if not self.s.live:
+            return f"DRY RUN: would cancel {len(sells)} sell(s): {listed}."
+        done, problems = self._cancel(sells)
+        lines = []
+        if done:
+            lines.append(f"Cancelled {len(done)} sell(s): " + ", ".join(
+                f"{fmt_qty(o.total_qty - o.filled_qty)} x {o.label} @ {fmt_price(o.limit_price)}" for o in done) + ".")
+        lines += problems
+        message = "\n".join(lines)
+        self.log.info("cancel: %s", message.replace("\n", " "), extra=FILE_ONLY)  # the reply shows it in the window
+        self.notifier.send(message)
+        return message
+
+    def _cancel(self, sells: List[OptionOrder]) -> Tuple[List[OptionOrder], List[str]]:
+        done, problems = [], []
+        for o in sells:
+            try:
+                self.broker.cancel_order(self.account_id, o.client_order_id, wait=2.0)
+                done.append(o)
+            except BrokerError as err:
+                problems.append(f"COULD NOT cancel the sell for {fmt_qty(o.total_qty - o.filled_qty)} x {o.label} "
+                                f"@ {fmt_price(o.limit_price)} ({err}). It may have filled already; check Webull.")
+            with self.lock:
+                self.open_sells.pop(o.client_order_id, None)
+        return done, problems
+
+    def close_positions(self, arg: str = "") -> str:
+        """Cancel its sells on a position and sell the whole position now, at the best bid."""
+        wanted = (arg or "").strip()
+        match = contract_matcher(wanted)
+        holdings = self._holdings(match)
+        if not holdings:
+            return "No option position to close" + ("." if match is None else " for that contract.")
+        if not wanted and len(holdings) > 1:
+            lines = ["You hold more than one option. Type close all, or close one of them:"]
+            for h in holdings:
+                strike = format(D(h.contract.strike).normalize(), "f")
+                lines.append(f"  close {strike}{h.contract.right[0].lower()}   ({fmt_qty(h.qty)} x {h.contract.label})")
+            return "\n".join(lines)
+        if not self.s.live:
+            lines = []
+            for h in holdings:
+                with self.lock:
+                    n = sum(1 for o in self.open_sells.values() if same_contract(o, h.contract))
+                price = close_price(h.last, self.s, h.contract.underlying) if h.last else None
+                lines.append(f"DRY RUN: would cancel {n} sell(s) and sell {fmt_qty(h.qty)} x {h.contract.label} "
+                             f"at the best bid (limit {fmt_price(price)}). Type live to make it real.")
+            return "\n".join(lines)
+        return self._close(holdings)
+
+    def _holdings(self, match: Optional[Callable[[OptionOrder], bool]] = None) -> List[Holding]:
+        return [h for h in map(parse_position, self.broker.positions(self.account_id))
+                if h and (match is None or match(h.contract))]
+
+    def _close(self, holdings: List[Holding]) -> str:
+        """Cancels its sells on these positions, then sells each one at the best bid, all straight away."""
+        with self.lock:
+            sells = [o for o in self.open_sells.values() if any(same_contract(o, h.contract) for h in holdings)]
+        done, lines = self._cancel(sells)
+        fresh = holdings
+        if sells:
+            self.sleep(0.5)  # a moment for Webull to free the contracts those sells held
+            try:
+                fresh = self._holdings()  # a take-profit may have filled meanwhile, in part or in full
+            except BrokerError as err:
+                self.log.warning("close: couldn't re-read your positions (%s); using the ones just read", err)
+        closing = []
+        for h in holdings:
+            now = next((x for x in fresh if same_contract(x.contract, h.contract)), None)
+            if now is None:
+                lines.append(f"{h.contract.label}: nothing left to close (its take-profit may have filled).")
+                continue
+            result = self._place_close(now)
+            if isinstance(result, str):
+                lines.append(result)
+            else:
+                closing.append((result, sum(1 for o in done if same_contract(o, h.contract))))
+        lines += self._report_closes(closing)
+        message = "\n".join(lines)
+        self.last_action = message.replace("\n", " ")
+        self.log.info("close: %s", self.last_action, extra=FILE_ONLY)  # the reply shows it in the window
+        self.notifier.send(message)
+        return message
+
+    def _place_close(self, h: Holding):
+        """One close sell, with up to four tries. Returns (client order ID, holding, limit) or why not."""
+        c = h.contract
+        reason, tried, unclear = "no answer", [], False
+        for attempt, pause in enumerate(self.CLOSE_RETRY):
+            if pause:
+                self.sleep(pause)  # usually contracts that a cancelled sell hasn't released yet
+                if unclear:  # an earlier try may have gone in after all
+                    found = self._close_went_in(tried)
+                    if found:
+                        return found
+                try:
+                    h = next((x for x in self._holdings() if same_contract(x.contract, c)), None)
+                except BrokerError:
+                    pass  # keep the last numbers
+                if h is None:
+                    return f"{c.label}: nothing left to close (its take-profit may have filled)."
+            if h.last is None:
+                return f"COULD NOT close {c.label}: Webull didn't give a last price. Close it in Webull."
+            price = close_price(h.last, self.s, c.underlying)
+            coid = close_client_order_id(c, h.qty, attempt)
+            tried.append((coid, h, price))
+            try:
+                self.broker.place_sell_limit(self.account_id, c, h.qty, price, coid, self.close_intent)
+            except BrokerError as err:
+                reason = str(err) or "refused"
+                unclear = unclear or not (err.rejected or err.busy)
+                self.log.warning("close: Webull didn't take the sell for %s x %s @ %s (try %d): %s",
+                                 fmt_qty(h.qty), c.label, fmt_price(price), attempt + 1, reason)
+                continue
+            self._track_sell(coid, c, h.qty, price)
+            return coid, h, price
+        if unclear:
+            found = self._close_went_in(tried)
+            if found:
+                return found
+        return (f"COULD NOT close {c.label}: {reason}. Close it in Webull (a sell you placed in the app keeps its "
+                f"contracts until you cancel it there).")
+
+    def _close_went_in(self, tried):
+        """After an unclear error: did one of the earlier tries reach Webull?"""
+        for coid, h, price in tried:
+            try:
+                found = self.broker.order_detail(self.account_id, coid, wait=1.0)
+            except BrokerError:
+                continue
+            if found and str(found.get("status") or "").upper() not in ("", "FAILED", "REJECTED", "CANCELLED"):
+                self._track_sell(coid, h.contract, h.qty, price)
+                return coid, h, price
+        return None
+
+    def _track_sell(self, coid: str, c: OptionOrder, qty: Decimal, price: Decimal) -> None:
+        """Remembers a sell it just placed, so `cancel` and `close` can find it straight away."""
+        with self.lock:
+            self._sell_times[coid] = time.monotonic()
+            self.open_sells[coid] = OptionOrder(
+                key=coid, client_order_id=coid, order_id="", side="SELL", status="SUBMITTED",
+                underlying=c.underlying, strike=c.strike, expiry=c.expiry, right=c.right,
+                total_qty=qty, filled_qty=D(0), avg_price=None, limit_price=price)
+
+    def _report_closes(self, closing) -> List[str]:
+        """Waits a few seconds for the closes to fill, then says how each one went."""
+        deadline = time.monotonic() + self.CLOSE_FILL_WAIT
+        if closing and self.CLOSE_FILL_WAIT:
+            self.sleep(0.3)  # a sell at the bid usually fills within a moment
+        lines = []
+        for (coid, h, limit), cancelled in closing:
+            c = h.contract
+            filled, avg, status = D(0), None, ""
+            while True:
+                try:  # waits its turn under Webull's limit, leaving a look-up free for fill alerts
+                    left = max(0.0, deadline - time.monotonic())
+                    detail = parse_order(self.broker.order_detail(self.account_id, coid, wait=left, reserve=1))
+                except BrokerError:
+                    detail = None
+                if detail is not None:
+                    filled, avg, status = detail.filled_qty, detail.avg_price, detail.status
+                if filled >= h.qty or time.monotonic() >= deadline:
+                    break
+                self.sleep(0.5)
+            first = f"cancelled {cancelled} sell(s), then " if cancelled else ""
+            if filled >= h.qty:
+                lines.append(f"CLOSED {fmt_qty(h.qty)} x {c.label}: {first}sold @ {fmt_price(avg)}.")
+            elif filled > 0:
+                lines.append(f"CLOSING {fmt_qty(h.qty)} x {c.label}: {first}{fmt_qty(filled)} sold @ {fmt_price(avg)} "
+                             f"so far; the rest is working at the best bid, down to {fmt_price(limit)}. Check Webull.")
+            else:
+                state = f" ({status.lower()})" if status else ""
+                lines.append(f"CLOSING {fmt_qty(h.qty)} x {c.label}: {first}the sell is in at the best bid, down to "
+                             f"{fmt_price(limit)}, not filled yet{state}. Check Webull.")
+        return lines
+
     def status_text(self) -> str:
         s = self.s
         symbols = ", ".join(sorted(s.symbols)) if s.symbols else "every option you buy"
@@ -955,11 +1515,14 @@ class TakeProfitEngine:
                   "down": "unavailable, using the backup check"}.get(self.events_state, self.events_state)
         lines = [
             f"Mode: {mode}{'  [PAUSED]' if self.paused else ''}",
-            f"Take-profit: ${fmt_dollars(s.tp_dollars)} a contract (${s.tp_dollars / 100:.2f} above your fill), rounded {s.rounding}",
+            f"Take-profit: {describe_tp(s)}, rounded {s.rounding}",
             f"Watching: {symbols}",
             f"Live fill alerts: {alerts}; backup check every {s.poll_seconds:g}s (open and recent orders take turns)",
-            f"Since start: {self.placed} placed, {self.failed} failed, {self.dry_runs} dry-run",
+            f"Since start: {self.placed} placed, {self.failed} failed, {self.dry_runs} dry-run; "
+            f"{len(self.open_sells)} of its sells open now",
         ]
+        if self.keys_text:
+            lines.append(f"Keys (from any window): {self.keys_text}")
         if self.last_action:
             lines.append(f"Last: {self.last_action}")
         return "\n".join(lines)
@@ -969,7 +1532,27 @@ class TakeProfitEngine:
 # Typed commands
 # --------------------------------------------------------------------------
 
+def set_take_profit(store: SettingsStore, raw: str) -> str:
+    """Saves a take-profit typed as `tp ...` (or given with --tp) and says what it is now."""
+    levels = parse_levels(raw)
+    if not levels:
+        raise ValueError("Type it like: tp 20, tp 5%, or tp 50% +10, 50% +20")
+    if len(levels) == 1 and not levels[0].percent:
+        value = levels[0].amount
+        changes = {"dollars_per_contract": fmt_dollars(value)}
+        if store.settings.tp_levels:
+            changes["levels"] = ""  # back to a single dollar take-profit
+        store.save_values("take_profit", changes)
+        return (f"Take-profit is now ${fmt_dollars(value)} a contract (${value / 100:.2f} above your fill). "
+                f"It applies to your next fills; sells already placed stay where they are.")
+    store.save_values("take_profit", {"levels": levels_spec(levels)})
+    return (f"Take-profit is now {describe_tp(store.settings)}. "
+            f"It applies to your next fills; sells already placed stay where they are.")
+
+
 class Console:
+    TP_WORDS = ("tp", "takeprofit", "take-profit")
+
     def __init__(self, engine: TakeProfitEngine, store: SettingsStore, stop: threading.Event):
         self.engine = engine
         self.store = store
@@ -981,17 +1564,25 @@ class Console:
             return ""
         cmd, _, arg = line.partition(" ")
         cmd = cmd.lower()
-        if cmd in ("tp", "takeprofit", "take-profit") or re.fullmatch(r"\$?\d+(\.\d+)?", cmd):
-            raw = arg.strip() if cmd in ("tp", "takeprofit", "take-profit") else cmd
+        if cmd in self.TP_WORDS or re.match(r"[+$]*\d", cmd):
+            raw = arg.strip() if cmd in self.TP_WORDS else line  # "20", "5%" or "50% +10, 50% +20" alone work too
             if not raw:
-                return f"Take-profit is ${fmt_dollars(self.store.settings.tp_dollars)} a contract. Change it like: tp 20"
+                return (f"Take-profit is {describe_tp(self.store.settings)}. "
+                        f"Change it like: tp 20, tp 5%, or tp 50% +10, 50% +20")
             try:
-                value = parse_tp(raw)
+                return set_take_profit(self.store, raw)
             except ValueError as err:
                 return str(err)
-            self.store.save_value("take_profit", "dollars_per_contract", fmt_dollars(value))
-            return (f"Take-profit is now ${fmt_dollars(value)} a contract (${value / 100:.2f} above your fill). "
-                    f"It applies to your next fills; sells already placed stay where they are.")
+        if cmd in ("cancel", "close"):
+            try:
+                with self.engine.command_lock:  # a typed command and a key press take turns
+                    if cmd == "cancel":
+                        return self.engine.cancel_sells(arg)
+                    return self.engine.close_positions(arg)
+            except ValueError as err:
+                return str(err)
+            except BrokerError as err:
+                return f"COULD NOT {cmd}: Webull didn't answer ({err}). Do it in Webull."
         if cmd == "status":
             return self.engine.status_text()
         if cmd == "pause":
@@ -1010,7 +1601,8 @@ class Console:
             self.stop.set()
             return "Stopping..."
         if cmd in ("help", "?", "h"):
-            return HELP
+            keys = self.engine.keys_text
+            return HELP + (f"\nKeys that work from any window: {keys} (change them in config.ini)" if keys else "")
         return "Unknown command. Type help."
 
     def run(self) -> None:
@@ -1019,16 +1611,137 @@ class Console:
                 line = input()
             except (EOFError, KeyboardInterrupt, OSError):
                 return  # no keyboard attached (e.g. running as a service)
-            reply = self.handle(line)
+            try:
+                reply = self.handle(line)
+            except Exception as err:  # keep the window taking commands whatever happens
+                self.engine.log.exception("Command failed: %s", line)
+                reply = f"That didn't work ({err}). Check Webull, and try again."
             if reply:
                 print(reply, flush=True)
+
+
+# Words in a reply that mean a key press needs a look (it plays the other sound).
+KEY_TROUBLE = ("COULD NOT", "not filled", "Check Webull", "DRY RUN", "No option position", "No open sells",
+               "more than one", "nothing left", "Which contract", "Unknown command", "didn't work")
+WM_QUIT, WM_HOTKEY, WM_USER, PM_NOREMOVE = 0x0012, 0x0312, 0x0400, 0x0000
+
+
+class Hotkeys:
+    """Keys that run a command from any window (Windows only), so a macro pad can close a trade with
+    Webull in front. A press while the last one is still running is ignored, so a double press can't
+    close twice."""
+
+    def __init__(self, run_command: Callable[[str], str], bindings, log: logging.Logger, sounds: bool = True,
+                 register: Optional[Callable[[int, int, int], bool]] = None):
+        self.run_command = run_command
+        self.bindings = list(bindings)
+        self.log = log
+        self.sounds = sounds
+        self._register = register    # tests stand in for Windows' RegisterHotKey
+        self.active: Dict[int, Tuple[str, str]] = {}
+        self.busy = threading.Lock()
+        self.ready = threading.Event()
+        self.thread_id = 0
+        self._user32 = None
+
+    def start(self) -> bool:
+        if sys.platform != "win32" or not self.bindings:
+            return False
+        threading.Thread(target=self._loop, name="keys", daemon=True).start()
+        self.ready.wait(3.0)
+        return bool(self.active)
+
+    def describe(self) -> str:
+        return ", ".join(f"{key} = {command}" for command, key in self.active.values())
+
+    @staticmethod
+    def _windows():
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
+                                        wintypes.UINT]
+        user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        for fn in (user32.RegisterHotKey, user32.UnregisterHotKey, user32.GetMessageW, user32.PeekMessageW,
+                   user32.PostThreadMessageW):
+            fn.restype = wintypes.BOOL
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        return ctypes, wintypes.MSG, user32, kernel32
+
+    def _loop(self) -> None:
+        try:
+            ctypes, MSG, user32, kernel32 = self._windows()
+            msg = MSG()
+            user32.PeekMessageW(ctypes.byref(msg), None, WM_USER, WM_USER, PM_NOREMOVE)  # gives this thread a queue
+            self.thread_id = kernel32.GetCurrentThreadId()
+            self._user32 = user32
+            register = self._register or (
+                lambda n, mods, code: user32.RegisterHotKey(None, n, mods | MOD_NOREPEAT, code))
+            for n, (command, key) in enumerate(self.bindings, start=1):
+                mods, code = parse_hotkey(key)
+                if register(n, mods, code):
+                    self.active[n] = (command, key)
+                else:
+                    self.log.warning("Couldn't use %s for %s: another program is using that key.", key, command)
+        except Exception as err:
+            self.log.warning("Keys aren't available: %s", err)
+            return
+        finally:
+            self.ready.set()
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY and msg.wParam in self.active:
+                    self.press(*self.active[msg.wParam])
+        finally:
+            if self._register is None:
+                for n in self.active:
+                    user32.UnregisterHotKey(None, n)
+
+    def stop(self) -> None:
+        if self._user32 is not None and self.thread_id:
+            self._user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
+
+    def press(self, command: str, key: str) -> None:
+        if not self.busy.acquire(blocking=False):
+            self.log.info("%s: still busy with the last key, so this press was ignored.", key)
+            return
+        threading.Thread(target=self._run, args=(command, key), name="key", daemon=True).start()
+
+    def _run(self, command: str, key: str) -> None:
+        try:
+            self.log.info("%s pressed: %s", key, command)
+            try:
+                reply = self.run_command(command)
+            except Exception as err:
+                self.log.exception("%s: %s failed", key, command)
+                reply = f"COULD NOT {command}: {err}. Check Webull."
+        finally:
+            self.busy.release()
+        if reply:
+            print(reply, flush=True)
+        self.sound(reply)
+
+    def sound(self, reply: str) -> None:
+        """A short sound: the usual one when it's done, the error one if the reply needs a look."""
+        if not self.sounds or sys.platform != "win32":
+            return
+        try:
+            import winsound
+            trouble = any(word in (reply or "") for word in KEY_TROUBLE)
+            winsound.MessageBeep(winsound.MB_ICONHAND if trouble else winsound.MB_OK)
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------
 # Startup
 # --------------------------------------------------------------------------
 
-def setup_logging(log_dir: Path) -> logging.Logger:
+def setup_logging(log_dir: Path, queued: bool = True) -> logging.Logger:
     log_dir.mkdir(parents=True, exist_ok=True)
     log = logging.getLogger("autotp")
     log.setLevel(logging.DEBUG)
@@ -1037,7 +1750,17 @@ def setup_logging(log_dir: Path) -> logging.Logger:
         console = logging.StreamHandler(sys.stdout)
         console.setLevel(logging.INFO)
         console.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%H:%M:%S"))
-        log.addHandler(console)
+        console.addFilter(lambda record: not getattr(record, "file_only", False))
+        if queued:
+            # The window gets its lines through a queue: in a Windows console, starting to select text
+            # pauses everything written to it until the selection ends, and the sells mustn't wait for that.
+            lines: "queue.SimpleQueue" = queue.SimpleQueue()
+            logging.handlers.QueueListener(lines, console, respect_handler_level=True).start()
+            to_window = logging.handlers.QueueHandler(lines)
+            to_window.setLevel(logging.INFO)
+            log.addHandler(to_window)
+        else:
+            log.addHandler(console)
         file = logging.handlers.TimedRotatingFileHandler(
             log_dir / "autotp.log", when="midnight", backupCount=30, encoding="utf-8")
         file.setLevel(logging.DEBUG)
@@ -1074,7 +1797,8 @@ def choose_account(accounts: List[dict], wanted: str) -> Optional[dict]:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Webull auto take-profit for option buys.")
     parser.add_argument("--config", default=str(BASE_DIR / "config.ini"), help="settings file (default: config.ini)")
-    parser.add_argument("--tp", help="take-profit in dollars per contract, e.g. 20 (saved to config.ini)")
+    parser.add_argument("--tp", help="take-profit, e.g. 20 ($ a contract), 5%% or \"50%% +10, 50%% +20\" "
+                                     "(saved to config.ini)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="place real sell orders (saved to config.ini)")
     mode.add_argument("--dry-run", action="store_true", help="only show what it would place (saved to config.ini)")
@@ -1091,7 +1815,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         store = SettingsStore(config_path)
         if args.tp:
-            store.save_value("take_profit", "dollars_per_contract", fmt_dollars(parse_tp(args.tp)))
+            set_take_profit(store, args.tp)
         if args.live:
             store.save_value("take_profit", "mode", "live")
         if args.dry_run:
@@ -1134,7 +1858,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.check:
         opens = [o for o in map(parse_order, broker.open_orders(account_id)) if o]
         print(f"Connection works. {len(opens)} open option order(s) right now.")
-        print(f"Take-profit: ${fmt_dollars(s.tp_dollars)} a contract. Mode: {s.mode}.")
+        print(f"Take-profit: {describe_tp(s)}. Mode: {s.mode}.")
         return 0
 
     notifier = Notifier(store, log)
@@ -1168,9 +1892,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         threading.Thread(target=events_loop, name="fill-alerts", daemon=True).start()
 
+    console = Console(engine, store, stop)
+    keys = Hotkeys(console.handle, s.hotkeys, log, sounds=s.key_sounds)
+    if keys.start():
+        engine.keys_text = keys.describe()
     print(engine.status_text())
     print("Type help for commands.")
-    console = Console(engine, store, stop)
     threading.Thread(target=console.run, name="console", daemon=True).start()
 
     backoff = 0.0
@@ -1179,8 +1906,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             started = time.time()
             try:
                 if store.maybe_reload():
-                    log.info("Settings changed: take-profit $%s a contract, %s.",
-                             fmt_dollars(store.settings.tp_dollars), store.settings.mode)
+                    log.info("Settings changed: take-profit %s, %s.", describe_tp(store.settings), store.settings.mode)
             except ValueError as err:
                 log.error("config.ini has a problem (%s); keeping the previous settings.", err)
                 try:
@@ -1207,6 +1933,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             stop.wait(wait)
     except KeyboardInterrupt:
         pass
+    keys.stop()
     print("Stopped. Any take-profit sells it placed stay open in Webull.")
     return 0
 
