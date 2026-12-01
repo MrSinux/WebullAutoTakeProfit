@@ -1,0 +1,157 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>How it works</title>
+<style>
+:root { --bg1:#f6f8fb; --bg2:#eaeff5; --ink:#0f172a; --sub:#475569; --mute:#64748b; --card:#ffffff; --line:#e2e8f0;
+  --lane:rgba(226,232,240,.38); --laneline:rgba(148,163,184,.28); --dash:#cbd5e1; --code:#f1f5f9;
+  --blue:#2563eb; --purple:#7c3aed; --green:#047857; --greenfill:#059669; --filled:#d1fae5; --amber:#b45309; --amberbg:#fff7ed;
+  --shadow:0 6px 22px rgba(15,23,42,.08), 0 1px 3px rgba(15,23,42,.06); --pill:#ffffff; --keybg:#ffffff; --keyedge:#94a3b8; }
+:root[data-theme="dark"] { --bg1:#0f151c; --bg2:#161d27; --ink:#e6edf3; --sub:#a3b1c2; --mute:#8b98a9; --card:#1b2430; --line:#2b3747;
+  --lane:rgba(255,255,255,.025); --laneline:rgba(148,163,184,.14); --dash:#334155; --code:#111821;
+  --blue:#60a5fa; --purple:#a78bfa; --green:#34d399; --greenfill:#059669; --filled:rgba(52,211,153,.14); --amber:#fbbf24; --amberbg:rgba(251,191,36,.08);
+  --shadow:0 6px 22px rgba(0,0,0,.35); --pill:#1b2430; --keybg:#243042; --keyedge:#0b1118; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: transparent; }
+body { width: 1800px; font-family: Inter, "Segoe UI", system-ui, sans-serif; color: var(--ink); }
+.board { position: relative; width: 1800px; height: 1640px; border-radius: 28px; overflow: hidden;
+  background: linear-gradient(160deg, var(--bg1) 0%, var(--bg2) 55%); }
+.abs { position: absolute; }
+h1 { position: absolute; left: 66px; top: 44px; font-size: 58px; font-weight: 800; letter-spacing: -0.035em; }
+h1 span, .g { color: var(--green); }
+.legend { position: absolute; right: 64px; top: 70px; display: flex; gap: 30px; font-size: 22px; color: var(--sub); }
+.legend i { display: inline-block; width: 11px; height: 11px; border-radius: 50%; margin-right: 10px; vertical-align: 2px; }
+.sub { position: absolute; left: 66px; top: 122px; font-size: 22px; color: var(--sub); }
+.lane { position: absolute; left: 48px; width: 1704px; border-radius: 26px; background: var(--lane); border: 1px solid var(--laneline); }
+.lane-label { position: absolute; left: 50px; transform: translate(-50%, -50%) rotate(-90deg); white-space: nowrap;
+  font-size: 22px; font-weight: 800; letter-spacing: .16em; display: flex; align-items: center; gap: 12px; }
+.lane-label i { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+.step { position: absolute; display: flex; align-items: center; gap: 14px; font-size: 28px; font-weight: 700; letter-spacing: -0.01em; }
+.num { width: 44px; height: 44px; border-radius: 50%; color: #fff; display: flex; align-items: center; justify-content: center; font-size: 22px; font-weight: 700; }
+.you .num, .num.you { background: var(--blue); } .num.wb { background: #7c3aed; } .num.tp { background: var(--greenfill); }
+.card { position: absolute; background: var(--card); border: 1px solid var(--line); border-radius: 16px; box-shadow: var(--shadow); padding: 18px 20px; }
+.tag { display: inline-block; font-size: 13px; font-weight: 800; letter-spacing: .06em; color: #fff; padding: 3px 8px; border-radius: 5px; margin-right: 10px; vertical-align: 3px; }
+.tag.buy { background: #2563eb; } .tag.sell { background: #047857; }
+.t { font-size: 22px; font-weight: 700; }
+.m { font-size: 19px; color: var(--sub); margin-top: 8px; }
+.s { font-size: 16.5px; color: var(--sub); line-height: 1.45; margin-top: 10px; }
+.filled { display: inline-block; margin-top: 12px; font-size: 17px; font-weight: 700; color: var(--green); background: var(--filled); padding: 4px 12px; border-radius: 999px; }
+.note { position: absolute; border: 1.5px dashed var(--dash); border-radius: 16px; padding: 22px 26px; }
+.note h3 { font-size: 21px; font-weight: 700; margin-bottom: 10px; }
+.note p { font-size: 19px; line-height: 1.55; color: var(--sub); }
+code, .mono { font-family: "Cascadia Mono", Consolas, monospace; }
+.codebox { background: var(--code); border-radius: 10px; padding: 14px 16px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 15px; line-height: 25px; }
+.codebox .k { color: var(--purple); font-weight: 700; }
+.kv { display: flex; justify-content: space-between; font-size: 18.5px; color: var(--sub); padding: 6px 0; border-bottom: 1px solid var(--line); }
+.kv b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.arrowline { font-size: 18.5px; margin-top: 12px; color: var(--sub); } .arrowline b { color: var(--ink); }
+.calc { font-family: "Cascadia Mono", Consolas, monospace; font-size: 16.5px; line-height: 26px; }
+.dry { display: flex; align-items: center; gap: 14px; margin-top: 14px; font-size: 17px; color: var(--sub); }
+.dry span { font-size: 13px; font-weight: 800; letter-spacing: .06em; color: var(--amber); border: 1.5px solid var(--amber); background: var(--amberbg); padding: 3px 8px; border-radius: 6px; }
+.pill { position: absolute; transform: translate(-50%, -50%); background: var(--pill); border: 2px solid; border-radius: 999px; padding: 3px 14px; font-size: 18px; font-weight: 700; white-space: nowrap; }
+.section { position: absolute; left: 52px; font-size: 26px; font-weight: 700; letter-spacing: -0.01em; }
+.section small { font-size: 18px; font-weight: 600; color: var(--green); margin-left: 12px; letter-spacing: 0; }
+.box { position: absolute; width: 410px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px; box-shadow: var(--shadow); }
+.box h4 { font-size: 20px; font-weight: 700; margin-bottom: 10px; display: flex; align-items: center; gap: 10px; }
+.box p { font-size: 16.5px; line-height: 1.5; color: var(--sub); }
+.box.new { border-top: 3px solid var(--green); }
+.cap { font-family: "Cascadia Mono", Consolas, monospace; font-size: 14px; font-weight: 700; padding: 2px 8px; border-radius: 6px;
+  background: var(--keybg); border: 1.5px solid var(--line); box-shadow: 0 2px 0 var(--keyedge); }
+.box code { font-size: 15px; color: var(--ink); }
+</style></head>
+<body><div class="board">
+  <h1>How <span>autotp</span> works</h1>
+  <div class="legend"><span><i style="background:var(--blue)"></i>You</span><span><i style="background:var(--purple)"></i>Webull</span><span><i style="background:var(--green)"></i>autotp on your PC</span></div>
+  <p class="sub">One option buy, start to finish. Made-up numbers: 40 SPY 27 Nov 728 PUT bought at 3.50, take-profit $10 a contract.</p>
+
+  <div class="lane" style="top:172px;height:262px"><div class="lane-label" style="top:131px;color:var(--blue)"><i style="background:var(--blue)"></i>YOU</div></div>
+  <div class="lane" style="top:456px;height:278px"><div class="lane-label" style="top:139px;color:var(--purple)"><i style="background:var(--purple)"></i>WEBULL</div></div>
+  <div class="lane" style="top:756px;height:286px"><div class="lane-label" style="top:143px;color:var(--green)"><i style="background:var(--green)"></i>AUTOTP</div></div>
+
+  <!-- 1 -->
+  <div class="step" style="left:140px;top:192px"><div class="num you">1</div>You buy</div>
+  <div class="card" style="left:142px;top:252px;width:348px">
+    <div class="t"><span class="tag buy">BUY</span>SPY 27 Nov 728 PUT</div>
+    <div class="m">40 contracts · limit 3.50</div>
+    <div class="filled">Filled 40 @ 3.50</div>
+  </div>
+  <div class="note" style="left:543px;top:248px;width:752px;height:148px">
+    <h3 style="color:var(--blue)">Trade the way you already do</h3>
+    <p>Buy in the Webull app, on your phone or your PC. autotp covers every option buy on the account, or only the underlyings you list in <code>symbols</code>.</p>
+  </div>
+  <!-- 7 -->
+  <div class="step" style="left:1347px;top:192px"><div class="num wb" style="background:var(--purple)">7</div>The take-profit fills</div>
+  <div class="card" style="left:1347px;top:252px;width:349px">
+    <div class="t" style="font-size:28px">Sold 40 @ <span class="g">3.60</span></div>
+    <div class="m">40 × $10 = <b style="color:var(--ink)">$400</b> before fees</div>
+    <div class="s" style="margin-top:6px">about $368 after fees (about $0.80 a contract, round trip)</div>
+  </div>
+
+  <!-- 2 -->
+  <div class="step" style="left:140px;top:476px"><div class="num wb" style="background:var(--purple)">2</div>Webull reports the fill</div>
+  <div class="card" style="left:142px;top:534px;width:348px">
+    <div class="codebox"><span class="k">trade event</span><br>side: <b>BUY</b><br>scene_type: <b>FINAL_FILLED</b><br>client_order_id: …</div>
+  </div>
+  <div class="note" style="left:543px;top:518px;width:752px;height:198px">
+    <h3 style="color:var(--purple)">And a backup check</h3>
+    <p>If an event is missed, it still sees the fill. Your open orders and your last 15 minutes of orders take turns: one list a second in US market hours (9:25am to 4:20pm New York), inside Webull's limit of 2 calls in 2 seconds, and one every 30 seconds otherwise.</p>
+  </div>
+  <!-- 6 -->
+  <div class="step" style="left:1347px;top:476px"><div class="num wb" style="background:var(--purple)">6</div>The sell waits in Webull</div>
+  <div class="card" style="left:1347px;top:534px;width:349px">
+    <div class="t"><span class="tag sell">SELL</span>SPY 27 Nov 728 PUT</div>
+    <div class="m">40 · limit <b style="color:var(--ink)">3.60</b> · DAY · working</div>
+    <div class="s">Shows in the app like any order. No stop-loss is placed: <b style="color:var(--ink)">close</b> or <span class="cap">F13</span> gets you out.</div>
+  </div>
+
+  <!-- 3, 4, 5 -->
+  <div class="step" style="left:140px;top:776px"><div class="num tp">3</div>Reads the order</div>
+  <div class="card" style="left:142px;top:834px;width:348px;padding-top:12px">
+    <div class="kv"><span>Filled</span><b>40</b></div>
+    <div class="kv"><span>Average price</span><b>3.50</b></div>
+    <div class="kv"><span>Already covered</span><b>0 of 40</b></div>
+    <div class="arrowline"><span class="g">→</span> a sell for <b>40</b></div>
+  </div>
+  <div class="step" style="left:543px;top:776px"><div class="num tp">4</div>Prices the sell</div>
+  <div class="card" style="left:544px;top:834px;width:348px">
+    <div class="calc">3.50 + $10 a contract<br>= 3.50 + 0.10 = 3.60</div>
+    <div class="kv" style="border-bottom:none;border-top:1px solid var(--line);margin-top:6px"><span>SPY price step</span><b>1 cent</b></div>
+    <div class="arrowline" style="margin-top:4px"><span class="g">→</span> rounded up: <b class="g">3.60</b></div>
+  </div>
+  <div class="step" style="left:945px;top:776px"><div class="num tp">5</div>Places the sell</div>
+  <div class="card" style="left:946px;top:834px;width:349px">
+    <div class="codebox" style="font-size:14.5px;line-height:23px">SELL 40 · LIMIT 3.60 · DAY<br><span style="color:var(--sub)">id ATP…Q40, made from the buy</span></div>
+    <div class="dry"><span>DRY RUN</span>prints it, places nothing</div>
+  </div>
+
+  <!-- connectors -->
+  <svg class="abs" style="left:0;top:0" width="1800" height="1640" viewBox="0 0 1800 1640">
+    <defs>
+      <marker id="ab" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--blue)"/></marker>
+      <marker id="ap" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--purple)"/></marker>
+      <marker id="ag" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--green)"/></marker>
+    </defs>
+    <path d="M316 398V462" stroke="var(--blue)" stroke-width="2.5" marker-end="url(#ab)"/>
+    <path d="M316 700V762" stroke="var(--purple)" stroke-width="2.5" marker-end="url(#ap)"/>
+    <path d="M1522 468V424" stroke="var(--purple)" stroke-width="2.5" marker-end="url(#ap)"/>
+    <path d="M497 905H532" stroke="var(--green)" stroke-width="3" marker-end="url(#ag)"/>
+    <path d="M899 905H934" stroke="var(--green)" stroke-width="3" marker-end="url(#ag)"/>
+    <path d="M1300 882C1420 880 1470 830 1520 726" fill="none" stroke="var(--green)" stroke-width="2.5" marker-end="url(#ag)"/>
+  </svg>
+  <div class="pill" style="left:316px;top:430px;border-color:var(--blue);color:var(--blue)">fills</div>
+  <div class="pill" style="left:316px;top:732px;border-color:var(--purple);color:var(--purple)">trade event</div>
+  <div class="pill" style="left:1522px;top:442px;border-color:var(--purple);color:var(--purple)">price reaches 3.60</div>
+  <div class="pill" style="left:1560px;top:764px;border-color:var(--green);color:var(--green)">SELL 40 @ 3.60</div>
+
+  <!-- when it isn't one clean fill -->
+  <div class="section" style="top:1072px">When it isn't one clean fill</div>
+  <div class="box" style="left:48px;top:1116px;height:204px"><h4>Partial fills</h4><p>Each batch gets its own sell, priced from that batch: 15 at 3.40 sell at 3.60, then 25 at 3.44 sell at 3.64 (take-profit $20). With several take-profits, the batches add up to the planned split.</p></div>
+  <div class="box" style="left:479px;top:1116px;height:204px"><h4>Sell refused</h4><p>It tries again on the 5 or 10-cent step. SPY, QQQ and IWM keep their price, as does a busy answer. Up to four tries; if all fail, it alerts you in the window, and on Discord if set.</p></div>
+  <div class="box" style="left:910px;top:1116px;height:204px"><h4>Seen twice</h4><p>A ledger of what each buy has covered means a fill seen twice gets one sell. After a timeout, it checks whether an earlier try got through before it tries again.</p></div>
+  <div class="box" style="left:1341px;top:1116px;height:204px"><h4>Open before it started</h4><p>Fills from before it started are left alone, so a restart never sells positions you're managing yourself.</p></div>
+
+  <!-- 1.3 -->
+  <div class="section" style="top:1354px">Several take-profits, and your way out<small>new in 1.3</small></div>
+  <div class="box new" style="left:48px;top:1398px;height:206px"><h4>Several take-profits</h4><p><code>tp 50% +10, 30% +20, 20% +40</code> makes these 40 contracts three sells: 20 at 3.60, 12 at 3.70 and 8 at 3.90, placed at once. Spare contracts go to the first. <code>tp 5%</code> sells at 3.68.</p></div>
+  <div class="box new" style="left:479px;top:1398px;height:206px"><h4><code style="font-size:19px">close</code><span class="cap">F13</span></h4><p>Cancels its sells on the position, then sells all of it with a limit 20% under the last price, which fills at the best bid. It says how it filled within seconds.</p></div>
+  <div class="box new" style="left:910px;top:1398px;height:206px"><h4><code style="font-size:19px">cancel</code><span class="cap">F14</span></h4><p>Cancels the sells it placed, straight away: all of them, or one contract's (<code>cancel 728p</code>). Sells you placed in the app stay: Webull lets a program cancel only its own.</p></div>
+  <div class="box new" style="left:1341px;top:1398px;height:206px"><h4>Keys for a macro pad</h4><p>F13 and F14 work from any window, even with Webull in front. A double press acts once, a sound says it's done, and <code>live</code> is never on a key.</p></div>
+</div></body></html>

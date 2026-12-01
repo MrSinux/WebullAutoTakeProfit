@@ -38,7 +38,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidO
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 BASE_DIR = Path(__file__).resolve().parent
 D = Decimal
 CENT = D("0.01")
@@ -1497,6 +1497,9 @@ class TakeProfitEngine:
                 self.sleep(0.5)
             first = f"cancelled {cancelled} sell(s), then " if cancelled else ""
             if filled >= h.qty:
+                with self.lock:  # filled, so no longer one of its open sells
+                    self.open_sells.pop(coid, None)
+                    self._sell_times.pop(coid, None)
                 lines.append(f"CLOSED {fmt_qty(h.qty)} x {c.label}: {first}sold @ {fmt_price(avg)}.")
             elif filled > 0:
                 lines.append(f"CLOSING {fmt_qty(h.qty)} x {c.label}: {first}{fmt_qty(filled)} sold @ {fmt_price(avg)} "

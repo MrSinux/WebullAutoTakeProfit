@@ -808,6 +808,7 @@ class TestCancelAndClose(Base):
         self.assertEqual((close.qty, close.price), (D(25), D("2.72")))   # 20% under 3.40: fills at the best bid
         self.assertTrue(close.coid.startswith("ATPX"))
         self.assertIn("CLOSED 25 x SPY 26 Nov 729 PUT: cancelled 1 sell(s), then sold @ 2.72.", reply)
+        self.assertEqual(self.engine.open_sells, {})        # the take-profit cancelled, the close filled
 
     def test_close_sells_what_is_left_after_the_cancel(self):
         self.fill()

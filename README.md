@@ -1,13 +1,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png">
-    <img src="docs/hero.png" width="100%" alt="Webull Auto Take-Profit. Buy fills, take-profit placed. A console window in dry run ends with the line: DRY RUN, would place: SELL 40 x SPY 27 Nov 728 PUT bought @ 3.50 -> sell @ 3.60. Beside it, a card for SPY 27 Nov 728 PUT: bought 40 at 3.50, sell limit 40 at 3.60, DAY, plus $10 a contract rounded up to a valid price step.">
+    <img src="docs/hero.png" width="100%" alt="Webull Auto Take-Profit. Buy fills, take-profit placed. A console window in live mode shows a fill of 25 SPY 27 Nov 727 PUT at 3.40 getting three take-profit sells, 13 at 3.50, 7 at 3.60 and 5 at 3.80, then F13 pressed: close, and the position closed at 3.47. Beside it, a card for that fill with its three sell limits, and two keys: F13 for close and F14 for cancel, from any window.">
   </picture>
 </p>
 
 <p align="center">
   <a href="https://github.com/MrSinux/WebullAutoTakeProfit/actions/workflows/ci.yml"><img src="https://github.com/MrSinux/WebullAutoTakeProfit/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <img src="https://img.shields.io/badge/version-1.3.0-0f766e" alt="Version 1.3.0">
+  <img src="https://img.shields.io/badge/version-1.3.1-0f766e" alt="Version 1.3.1">
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4" alt="Platform: Windows">
   <img src="https://img.shields.io/badge/broker-Webull%20Malaysia%20OpenAPI-555555" alt="Broker: Webull Malaysia OpenAPI">
@@ -18,6 +18,8 @@
 It runs on your Windows PC while you trade, through Webull Malaysia's official OpenAPI and Python SDK, so it covers every single-leg option buy you place, from any device (bracket orders keep their own exits). When you want out, `close` cancels its sells and sells the position at the best bid, and `cancel` takes its sells down. Both work from a key too, even with Webull in front, so a macro pad can do it in one press.\
 The first time, it runs in dry run, where it only shows what it would place. Real orders start when you type `live`, and it stays live, even after a restart, until you type `dry`.\
 One Python file (the standard library plus Webull's SDK), `Decimal` for every price, and 92 tests that run on every push to `main`.
+
+**How it all works, day to day: read the [guide](GUIDE.md).** Your trading day, every kind of take-profit, `close` and `cancel`, the keys and a macro pad, what the window tells you, and what to do when something looks wrong.
 
 > [!NOTE]
 > **Unofficial, and at your own risk.** A personal tool, shared as is, with no warranty. It is not affiliated with, endorsed by or supported by Webull, and Webull is named here only to describe what it works with.
@@ -68,8 +70,8 @@ Type these while it runs:
 You can also edit `config.ini` while it runs. The take-profit (`dollars_per_contract` or `levels`), mode, `symbols`, rounding, the price-step lists, `poll_seconds`, `close_floor_percent` and the Discord webhook are picked up at the next backup check: within a second in US market hours, within 30 seconds outside them, and later while Webull isn't answering. The `[webull]` settings, `use_events`, `allow_margin`, the `[hotkeys]` and `key_sounds` are only read at start, so restart after changing them. If an editor saves by replacing the file, the current settings stay until the new file is complete. Typed commands apply at once.
 
 <p align="center">
-  <img src="docs/console-dry-run.png" width="100%" alt="The start.bat window in dry run. It connects and watches account DEMO (CASH), take-profit $10 a contract. A fill of 40 SPY 27 Nov 728 PUT at 3.50 prints DRY RUN, would place: SELL 40 at 3.60. Then tp 20 is typed; 15 and then 25 SPY 27 Nov 727 PUT fill at 3.40 and 3.44 and get sells at 3.60 and 3.64; 10 SPXW 27 Nov 7300 PUT at 4.85 gets a sell at 5.10. status shows 0 placed, 0 failed, 4 dry-run, and quit stops it.">
-  <br><sub>What <code>start.bat</code> looks like in dry run. The lines are the program's real output from <code>python tools/console_demo.py</code>, which runs it against a made-up account and sends nothing to Webull.</sub>
+  <img src="docs/console.png" width="100%" alt="The start.bat window, live against a made-up account. It connects, shows the mode, take-profit and keys, and a fill of 40 SPY 27 Nov 728 PUT at 3.50 gets a sell at 3.60. Then tp 50% +10, 30% +20, 20% +40 is typed, and a fill of 25 SPY 27 Nov 727 PUT at 3.40 gets three sells: 13 at 3.50, 7 at 3.60 and 5 at 3.80. close 728p cancels that position's sell and sells it at 3.37; F13 closes the other one, cancelling its three sells and selling at 3.47. status shows 4 placed and no sells open, and quit stops it.">
+  <br><sub>What <code>start.bat</code> looks like. The lines are the program's real output from <code>python tools/console_demo.py</code>, which runs it live against a made-up account on your PC, so nothing goes to Webull.</sub>
 </p>
 
 ### Options when you start it
@@ -89,7 +91,7 @@ You can also edit `config.ini` while it runs. The take-profit (`dollars_per_cont
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.png">
-    <img src="docs/how-it-works.png" width="100%" alt="How autotp works, in three lanes: you, Webull, and autotp on your PC. 1, you buy 40 SPY 27 Nov 728 PUT with a 3.50 limit and it fills. 2, Webull reports the fill as a trade event, with a backup check of your orders every second in US market hours. 3, autotp reads the order: 40 filled at an average of 3.50, 0 of 40 covered, so a sell for 40. 4, it prices the sell: 3.50 plus $10 a contract is 3.60, on SPY's 1-cent step. 5, it places SELL 40 LIMIT 3.60 DAY with an ID made from the buy; in dry run it only prints it. 6, the sell waits in Webull like any order. 7, the take-profit fills: 40 times $10 is $400 before fees, about $368 after. Below: partial fills get one sell per batch, a refused sell is tried again up to four times before an alert, on the 5 or 10-cent step except for SPY, QQQ and IWM, which keep their price (as does a busy answer), a fill seen twice gets one sell, and fills from before it started are left alone.">
+    <img src="docs/how-it-works.png" width="100%" alt="How autotp works, in three lanes: you, Webull, and autotp on your PC. 1, you buy 40 SPY 27 Nov 728 PUT with a 3.50 limit and it fills. 2, Webull reports the fill as a trade event, with a backup check of your orders every second in US market hours. 3, autotp reads the order: 40 filled at an average of 3.50, 0 of 40 covered, so a sell for 40. 4, it prices the sell: 3.50 plus $10 a contract is 3.60, on SPY's 1-cent step. 5, it places SELL 40 LIMIT 3.60 DAY with an ID made from the buy; in dry run it only prints it. 6, the sell waits in Webull like any order; no stop-loss is placed, and close or F13 gets you out. 7, the take-profit fills: 40 times $10 is $400 before fees, about $368 after. Below: partial fills get one sell per batch, a refused sell is tried again up to four times, a fill seen twice gets one sell, and fills from before it started are left alone. New in 1.3: several take-profits (these 40 contracts as 20 at 3.60, 12 at 3.70 and 8 at 3.90), close on F13, cancel on F14, and keys that work from any window.">
   </picture>
 </p>
 
@@ -104,10 +106,10 @@ You can also edit `config.ini` while it runs. The take-profit (`dollars_per_cont
 ## See it in motion
 
 <p align="center">
-  <img src="docs/console-in-motion.gif" width="100%" alt="Animated: the dry-run session replayed line by line. The program connects and shows the mode and take-profit, a fill of 40 SPY 27 Nov 728 PUT at 3.50 prints a would-be sell at 3.60, tp 20 is typed, two partial fills print one sell each at 3.60 and 3.64, an SPXW fill at 4.85 prints a sell at 5.10, then status and quit are typed.">
+  <img src="docs/console-in-motion.gif" width="100%" alt="Animated: the same session replayed line by line. A fill gets one take-profit, tp 50% +10, 30% +20, 20% +40 is typed, the next fill gets three sells, close 728p closes one position, F13 closes the other, then status and quit.">
 </p>
 
-The same made-up session as the picture above, replayed at its own pace: a fill, a new take-profit typed in, a partial fill that gets one sell per batch, an index option on a 10-cent step, then `status` and `quit`.
+The same made-up session as the picture above, replayed at its own pace: a fill with one take-profit, three take-profits typed in, a fill that gets three sells, a close by command and a close by key, then `status` and `quit`.
 
 ## How it behaves
 
@@ -187,6 +189,7 @@ Everything is in `config.ini`, which starts as a copy of `config.example.ini`. E
 | Alerts | The window, plus an optional Discord webhook |
 | Tests | `unittest`: 92 tests, most against a fake Webull; three build the SDK's real requests and send nothing |
 | CI | GitHub Actions on Windows, Python 3.10 and 3.13 |
+| Pictures | HTML pages and a recorded session, taken with Playwright and made smaller with Pillow (`tools/pictures.py`; not needed to run it) |
 
 ## Architecture
 
@@ -287,8 +290,10 @@ CI runs them on Windows with Python 3.10 and 3.13 on every push to `main` and ev
 ├── config.example.ini        # Every setting, with blank keys; copied to config.ini on the first run
 ├── requirements.txt          # webull-openapi-python-sdk
 ├── tests/test_autotp.py      # 92 tests, most against a fake Webull
+├── GUIDE.md                  # How it all works, day to day
 ├── tools/console_demo.py     # Runs the program against a made-up account, for the pictures
-├── docs/                     # Pictures for this README
+├── tools/pictures.py         # Makes the pictures in docs/ (with Playwright), from tools/pictures/
+├── docs/                     # Pictures for this README and the guide
 ├── .github/workflows/ci.yml  # Runs the tests on Windows
 ├── DECISIONS.md              # Why it is built the way it is
 └── .gitignore                # Keeps config.ini, token/ and logs/ out of git

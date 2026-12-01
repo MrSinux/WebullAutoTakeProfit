@@ -1,0 +1,108 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Hero</title>
+<style>
+:root { --bg1:#f6f8fb; --bg2:#eaeff5; --ink:#0f172a; --sub:#475569; --mute:#64748b; --green:#047857; --dot:#10b981;
+  --chip:#ffffff; --chipline:#cbd5e1; --card:#ffffff; --cardline:#e2e8f0; --shadow:0 24px 60px rgba(15,23,42,.12), 0 2px 8px rgba(15,23,42,.06);
+  --logo:#0f172a; --logoline:#1f293b; --key:#ffffff; --keyline:#cbd5e1; --keyedge:#94a3b8; --keyink:#0f172a; }
+:root[data-theme="dark"] { --bg1:#0f151c; --bg2:#161d27; --ink:#e6edf3; --sub:#a3b1c2; --mute:#8b98a9; --green:#34d399; --dot:#34d399;
+  --chip:#1b2430; --chipline:#364456; --card:#1b2430; --cardline:#2b3747; --shadow:0 24px 60px rgba(0,0,0,.45), 0 2px 8px rgba(0,0,0,.3);
+  --logo:#0b1a14; --logoline:#1f4636; --key:#243042; --keyline:#3a4a5f; --keyedge:#0b1118; --keyink:#e6edf3; }
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: transparent; }
+body { width: 1600px; height: 800px; font-family: Inter, "Segoe UI", system-ui, sans-serif; color: var(--ink); }
+.hero { position: relative; width: 1600px; height: 800px; border-radius: 28px; overflow: hidden;
+  background: linear-gradient(120deg, var(--bg1) 0%, var(--bg2) 60%, var(--bg2) 100%); }
+.brand { position: absolute; left: 90px; top: 96px; display: flex; align-items: center; gap: 24px; }
+.logo { width: 76px; height: 76px; border-radius: 17px; background: var(--logo); border: 1.5px solid var(--logoline);
+  display: flex; align-items: center; justify-content: center; }
+.brand h1 { font-size: 47px; font-weight: 800; letter-spacing: -0.02em; color: var(--green); }
+.head { position: absolute; left: 88px; top: 212px; font-size: 80px; line-height: 0.96; font-weight: 800; letter-spacing: -0.045em; }
+.head .g { color: var(--green); }
+.desc { position: absolute; left: 90px; top: 402px; width: 680px; font-size: 24.5px; line-height: 1.55; color: var(--sub); }
+.chips { position: absolute; left: 90px; top: 555px; display: flex; gap: 13px; }
+.chip { padding: 9px 20px; border-radius: 999px; background: var(--chip); border: 1.5px solid var(--chipline); font-size: 21px; color: var(--ink); }
+.small { position: absolute; left: 90px; top: 643px; font-size: 17px; color: var(--mute); }
+
+.term { position: absolute; left: 820px; top: 92px; width: 752px; background: #0c0c0c; border: 1px solid #3c3c3c; border-radius: 9px;
+  overflow: hidden; box-shadow: 0 22px 50px rgba(0,0,0,.28), 0 2px 8px rgba(0,0,0,.25); font-family: "Segoe UI", Inter, sans-serif; }
+.bar { height: 40px; background: #202020; display: flex; align-items: flex-end; padding-left: 10px; }
+.tab { height: 32px; background: #0c0c0c; border-radius: 7px 7px 0 0; display: flex; align-items: center; gap: 9px; padding: 0 12px 0 14px;
+  color: #f2f2f2; font-size: 12.5px; }
+.tab .icon { font-family: "Cascadia Mono", monospace; font-size: 9px; border: 1px solid #9a9a9a; border-radius: 2px; padding: 0 3px; line-height: 11px; }
+.tab .x { color: #a8a8a8; margin-left: 6px; }
+.plus { color: #d0d0d0; font-size: 16px; padding: 0 13px 7px 15px; }
+.chev { margin-bottom: 12px; }
+.ctl { margin-left: auto; align-self: flex-start; display: flex; color: #e8e8e8; font-size: 14px; }
+.ctl span { width: 44px; height: 32px; display: flex; align-items: center; justify-content: center; }
+pre { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; line-height: 18px; color: #cccccc; padding: 13px 18px 16px; white-space: pre; }
+pre b { color: #f2f2f2; }
+.cur { display: inline-block; width: 8px; height: 14px; background: #cccccc; vertical-align: -2px; }
+
+.card { position: absolute; left: 782px; top: 404px; width: 452px; padding: 26px 28px 22px; background: var(--card); border-radius: 20px;
+  box-shadow: var(--shadow); border: 1px solid var(--cardline); }
+.label { display: flex; align-items: center; gap: 10px; font-size: 16px; font-weight: 600; letter-spacing: 0.08em; color: var(--mute); }
+.label i { width: 10px; height: 10px; border-radius: 50%; background: var(--dot); }
+.card h2 { font-size: 27px; font-weight: 700; margin: 10px 0 14px; letter-spacing: -0.01em; }
+.row { display: grid; grid-template-columns: 112px 1fr auto; align-items: center; border-top: 1px solid var(--cardline); padding: 11px 0; }
+.row .k { font-size: 20px; color: var(--sub); }
+.row .v { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.row .v small { font-size: 16px; font-weight: 600; color: var(--mute); margin-left: 10px; }
+.row .v.g { color: var(--green); }
+.sells { display: grid; gap: 7px; }
+.pill { font-size: 14px; font-weight: 600; padding: 3px 11px; border-radius: 999px; border: 1.5px solid var(--chipline); color: var(--mute); }
+.pill.g { border-color: var(--green); color: var(--green); }
+.foot { border-top: 1px solid var(--cardline); padding-top: 12px; font-size: 16.5px; color: var(--mute); }
+
+.keys { position: absolute; left: 1276px; top: 446px; width: 300px; display: grid; gap: 26px; }
+.key { display: flex; align-items: center; gap: 20px; }
+.cap { width: 92px; height: 86px; border-radius: 16px; background: var(--key); border: 1.5px solid var(--keyline);
+  box-shadow: 0 7px 0 var(--keyedge), 0 14px 26px rgba(15,23,42,.18); display: flex; align-items: center; justify-content: center;
+  font-family: "Cascadia Mono", Consolas, monospace; font-weight: 700; font-size: 25px; color: var(--keyink); }
+.key b { font-size: 25px; font-weight: 700; }
+.key span { display: block; font-size: 16px; color: var(--mute); margin-top: 3px; }
+.keys .note { font-size: 16px; color: var(--mute); margin-top: 4px; width: 250px; }
+</style></head>
+<body><div class="hero">
+  <div class="brand">
+    <div class="logo"><svg width="46" height="36" viewBox="0 0 46 36"><path d="M3 9h22" stroke="#34d399" stroke-width="3.2" stroke-dasharray="5 3.4" stroke-linecap="round"/>
+      <path d="M4 31l11-11 7 6 13-14" fill="none" stroke="#e2e8f0" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="38" cy="9" r="5" fill="#34d399"/></svg></div>
+    <h1>Webull Auto Take-Profit</h1>
+  </div>
+  <div class="head">Buy fills.<br><span class="g">Take-profit placed.</span></div>
+  <div class="desc">A small Python program for Webull Malaysia's OpenAPI. When one of your option buys fills, it places your take&#8209;profit sells at once, and one key closes the trade.</div>
+  <div class="chips"><span class="chip">Python 3.10+</span><span class="chip">Webull OpenAPI</span><span class="chip">Windows</span><span class="chip">92 tests</span></div>
+  <div class="small">Unofficial. Not affiliated with or endorsed by Webull.</div>
+
+  <div class="term">
+    <div class="bar"><div class="tab"><span class="icon">&gt;_</span><span>C:\WINDOWS\system32\cmd.exe - python autotp.py</span><span class="x">&#x2715;</span></div>
+      <span class="plus">+</span><svg class="chev" width="11" height="7" viewBox="0 0 12 8"><path d="M1 1.5l5 5 5-5" fill="none" stroke="#d0d0d0" stroke-width="1.3"/></svg>
+      <div class="ctl"><span>&#x2013;</span><span>&#x2610;</span><span>&#x2715;</span></div></div>
+<pre>Webull auto take-profit 1.3.1
+Mode: LIVE (places real sell orders)
+Take-profit: 50% at +$10, 30% at +$20, 20% at +$40 (spare contracts go to the first), rounded up
+Keys (from any window): F13 = close, F14 = cancel
+22:31:59  PLACED: SELL 13 x SPY 27 Nov 727 PUT bought @ 3.40 -> sell @ 3.50 (1 of 3)
+22:31:59  PLACED: SELL 7 x SPY 27 Nov 727 PUT bought @ 3.40 -> sell @ 3.60 (2 of 3)
+22:31:59  PLACED: SELL 5 x SPY 27 Nov 727 PUT bought @ 3.40 -> sell @ 3.80 (3 of 3)
+22:32:47  F13 pressed: close
+CLOSED 25 x SPY 27 Nov 727 PUT: cancelled 3 sell(s), then sold @ 3.47.
+<span class="cur"></span></pre>
+  </div>
+
+  <div class="card">
+    <div class="label"><i></i>ONE FILL, THREE SELLS</div>
+    <h2>SPY 27 Nov 727 PUT</h2>
+    <div class="row"><span class="k">Bought</span><span class="v">25 @ 3.40</span><span class="pill">filled</span></div>
+    <div class="row"><span class="k">Sell limits</span>
+      <div class="sells"><span class="v g">13 @ 3.50<small>+$10</small></span><span class="v g">7 @ 3.60<small>+$20</small></span><span class="v g">5 @ 3.80<small>+$40</small></span></div>
+      <span class="pill g">DAY</span></div>
+    <div class="foot">Spare contracts go to the first target</div>
+  </div>
+
+  <div class="keys">
+    <div class="key"><div class="cap">F13</div><div><b>close</b><span>cancel its sells, sell now</span></div></div>
+    <div class="key"><div class="cap">F14</div><div><b>cancel</b><span>take its sells down</span></div></div>
+    <div class="note">From any window, even with Webull in front</div>
+  </div>
+</div></body></html>
